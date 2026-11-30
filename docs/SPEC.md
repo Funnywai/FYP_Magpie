@@ -35,8 +35,8 @@ User shares a public URL to the app
 | Backend | Node.js + TypeScript, Hono (REST) |
 | Database | Supabase (PostgreSQL + pgvector) |
 | Auth | Supabase Auth |
-| AI / Multimodal | Google Gemini (caption, vision/OCR, structured output, embeddings) |
-| Speech-to-text | Deepgram (Cantonese / mixed language) |
+| AI / Multimodal | OpenCode Go `deepseek-v4.1-flash`, selected Part 4 provider for vision/OCR + structured output (not wired yet); Google Gemini intended when regional access allows; embeddings not implemented |
+| Speech-to-text | Deepgram Nova-3 (Cantonese / mixed language) |
 | External | Google Maps/Places, HKO Open Data + Open-Meteo, TMDB/AniList/trace.moe (optional) |
 
 **Repository layout:** monorepo — `apps/mobile`, `apps/backend`, `packages/shared`, `docs`, `infra`.
@@ -47,6 +47,8 @@ User shares a public URL to the app
 - AI model calls go through a provider abstraction (`apps/backend/src/ai/providers`) so providers are swappable.
 - All external HTTP calls go through one wrapper (timeouts, retry/backoff, logging). A request's per-attempt timeout and caller abort stay active while the response body is read, not only until headers arrive.
 - All model output is validated against a schema before use.
+
+**Provider note (30 Nov 2026).** The selected Part 4 provider for OCR/vision/structured output is OpenCode Go `deepseek-v4.1-flash` (`OCR_PROVIDER=opencode-go`, `OCR_MODEL=deepseek-v4.1-flash`); Part 4 is not implemented yet. A 30 Nov 2026 smoke test on a synthetic image validated API, image input, and structured output only. Caption extraction is the deterministic Part 3 parser, not a model capability. Gemini API / Google AI Studio is unavailable in Hong Kong, and OpenRouter cannot serve Google models for this billing region, so Gemini is not currently wired; it remains the intended provider, and the provider abstraction keeps it swappable. Embeddings are not implemented; the embedding provider is decided in Step 5.
 
 ---
 
@@ -271,7 +273,7 @@ Phase 1 removes the 80-character caption heuristic and per-category sufficiency 
 ### 4.3 Automatic Categorisation & Highlights
 
 - Assign exactly one `content_type` from: `recipe`, `place`, `media`, `generic`. Use `generic` when no other type fits; do not invent new content types.
-- Classification is Gemini multimodal structured output, not a separate taxonomy.
+- Classification is not implemented yet. The selected provider for the Part 4/5 structured-output path is DeepSeek V4.1 Flash via OpenCode Go, with Gemini intended when accessible; it is not currently running.
 - Store fine-grained labels in `labels` (e.g. `japanese_restaurant`, `pasta`); do not store a separate category.
 - Highlights are short key points (e.g. recipe ingredients/steps; venue address/hours).
 - All outputs are user-editable (see 4.6).

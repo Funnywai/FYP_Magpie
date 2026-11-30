@@ -6,7 +6,9 @@ A mobile app that captures short-form social media content and makes it searchab
 
 ## Status
 
-**Foundation + auth.** Monorepo structure, local Supabase schema (13 tables + RLS), pgTAP tests, CI, and shared types are in place. The Expo app has email/password auth, session persistence, and the real saved-item list; remaining screens still use mock data. The capture pipeline is the next milestone (Phase 3, Nov–Dec 2026).
+**Foundation + auth + caption capture.** Monorepo structure, local Supabase schema (13 tables + RLS), pgTAP tests, CI, and shared types are in place. The Expo app has email/password auth, session persistence, and the real saved-item list; remaining screens still use mock data. Part 3 caption capture is shipped; the Part 4 video path and OCR persistence are the next milestone (Phase 3, Nov–Dec 2026).
+
+Part 4 will use OpenCode Go DeepSeek V4.1 Flash for OCR and Deepgram Nova-3 for ASR (selected and smoke-tested, not yet wired); Gemini is intended when accessible; the Part 4 video path is pending.
 
 ## Prerequisites
 
@@ -54,7 +56,7 @@ horizontally until a DB lease/claim token ships.
 
 ```
 apps/mobile     Expo app (auth + shell)
-apps/backend    Hono API (JWT auth + protected items; capture next)
+apps/backend    Hono API (JWT auth, protected items, caption capture; video path next)
 packages/shared Shared types + zod schemas
 infra/supabase  DB config, migrations, seed, pgTAP tests
 ```

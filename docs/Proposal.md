@@ -205,6 +205,8 @@ The following timeline assumes a **one-year academic project** (September to Apr
 > **Timeline revision (31 Oct 2026).** The Phase 2 capture pipeline prototype was not completed by the end of October and is carried into Phase 3. Phase 3 now spans November–December 2026: auth, capture and item APIs in November; representation, embeddings and semantic search in December. Phase 4–6 milestones and the final submission date are unchanged. The table above records the original plan for reference.
 >
 > **Status (12 Nov 2026).** Auth E2E is complete (backend + mobile). Capture and item APIs remain for November; representation, embeddings and semantic search for December.
+>
+> **Provider revision (30 Nov 2026).** The Part 4 implementation will use DeepSeek V4.1 Flash through OpenCode Go for OCR/vision/structured output, and Deepgram Nova-3 for speech-to-text. The currently shipped code has deterministic caption capture only; a provider smoke test on a synthetic image passed, but OCR and ASR are not wired. Gemini API / Google AI Studio is unavailable in Hong Kong and OpenRouter blocks Google models for this billing region, so Gemini is not wired at present; it remains the intended provider if access changes, and the provider abstraction keeps it swappable. The embedding provider decision is deferred to Step 5.
 
 ---
 
