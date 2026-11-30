@@ -6,11 +6,11 @@ A mobile app that captures short-form social media content and makes it searchab
 
 ## Status
 
-**Foundation + auth + caption capture + Part 4 media pipeline.** Monorepo structure, local Supabase schema (14 tables + RLS), pgTAP tests, CI, and shared types are in place. The Expo app has email/password auth, session persistence, and the real saved-item list; remaining screens still use mock data.
+**Foundation + auth + capture pipeline + Part 4 media pipeline.** Monorepo structure, local Supabase schema (14 tables + RLS), pgTAP tests, CI, and shared types are in place. The Expo app has email/password auth, session persistence, and the real saved-item list. Home, Detail, and Share use the real API; Map and Itinerary still use local preview data. A single foreground tracker keeps known queued/processing items current across Library, Share, and Detail without manual refresh.
 
-Part 3 caption capture is shipped. Part 4 adds the bounded Instagram transient-video path: caption → pinned CDN download → local ffprobe/ffmpeg → Deepgram Nova-3 ASR → one OpenCode Go DeepSeek V4.1 Flash OCR request for up to five frames → private `capture-media` Storage derivatives committed with the OCR checkpoint. The embed/post-page fetch remains capped at three HTTP requests (4 MiB per HTML body) per capture job; the separately bounded CDN video GET does not consume that budget. The deterministic local integration suites pass. The paid live reel gate is opt-in and requires the fixture URLs below; it is not run by default.
+Part 3 caption capture is shipped. Part 4 adds the bounded Instagram transient-video path: caption → pinned CDN download → local ffprobe/ffmpeg → Deepgram Nova-3 ASR → one streamed OpenCode Go GLM-5.3-Flash OCR request for up to five frames → private `capture-media` Storage derivatives committed with the OCR checkpoint. The embed/post-page fetch remains capped at three HTTP requests (4 MiB per HTML body) per capture job; the separately bounded CDN video GET does not consume that budget. The deterministic local integration suites pass. The paid live reel gate is opt-in and requires the fixture URLs below; it is not run by default.
 
-The earlier 30 Nov 2026 provider smoke test proved only the OpenCode Go API, image input, and structured output on one synthetic image. The shipping implementation also enforces strict five-frame coverage, schema validation, private media persistence, and worker checkpoints.
+The 1 Dec 2026 provider-level run passed 10/10 streaming attempts on the dense Cantonese fixture with all five frames correct; this is not yet a full app acceptance. The earlier 30 Nov 2026 DeepSeek V4.1 Flash smoke test proved only the OpenCode Go API, image input, and structured output on one synthetic image. The shipping implementation also enforces strict five-frame coverage, schema validation, private media persistence, and worker checkpoints.
 
 ## Prerequisites
 
@@ -85,7 +85,7 @@ MAGPIE_DB_TEST=1 MAGPIE_IG_E2E=0 MAGPIE_IG_PART4_E2E=0 \
 
 The Part 4 paid/live gate additionally requires `MAGPIE_IG_PART4_E2E=1`,
 `MAGPIE_IG_NASA_REEL_URL`, `MAGPIE_IG_CANTONESE_REEL_URL`, `MAGPIE_IG_NASA_EXPECTED_OCR`, and
-`MAGPIE_IG_CANTONESE_EXPECTED_ASR`, plus both provider keys, `ffmpeg`/`ffprobe`, `python3` with
+`MAGPIE_IG_CANTONESE_EXPECTED_ASR`, `OCR_MODEL`, plus both provider keys, `ffmpeg`/`ffprobe`, `python3` with
 Pillow (used only to generate five synthetic OCR frames), and a confirmation that the account and
 workspace permit the traffic. The suite fails rather than skips when a prerequisite is missing:
 
@@ -105,7 +105,7 @@ injects `MAGPIE_IG_MEDIA_POLICY=never`.
 ## Structure
 
 ```
-apps/mobile     Expo app (auth + shell)
+apps/mobile     Expo app (auth, capture, library, detail)
 apps/backend    Hono API (JWT auth, protected items, caption + Part 4 video capture)
 packages/shared Shared types + zod schemas
 infra/supabase  DB config, migrations, seed, pgTAP tests

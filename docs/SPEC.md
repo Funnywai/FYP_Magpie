@@ -29,15 +29,15 @@ User shares a public URL to the app
 
 ## 2. Tech Stack & Conventions
 
-| Layer           | Choice                                                                                                                                                                                            |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Mobile          | React Native + Expo (dev-client required for share extension)                                                                                                                                     |
-| Backend         | Node.js + TypeScript, Hono (REST)                                                                                                                                                                 |
-| Database        | Supabase (PostgreSQL + pgvector)                                                                                                                                                                  |
-| Auth            | Supabase Auth                                                                                                                                                                                     |
-| AI / Multimodal | OpenCode Go `deepseek-v4.1-flash`, Part 4 provider for vision/OCR + structured output (wired through the backend); Google Gemini intended when regional access allows; embeddings not implemented |
-| Speech-to-text  | Deepgram Nova-3 (Cantonese / mixed language)                                                                                                                                                      |
-| External        | Google Maps/Places, HKO Open Data + Open-Meteo, TMDB/AniList/trace.moe (optional)                                                                                                                 |
+| Layer           | Choice                                                                                                                                                                                                                          |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Mobile          | React Native + Expo (dev-client required for share extension)                                                                                                                                                                   |
+| Backend         | Node.js + TypeScript, Hono (REST)                                                                                                                                                                                               |
+| Database        | Supabase (PostgreSQL + pgvector)                                                                                                                                                                                                |
+| Auth            | Supabase Auth                                                                                                                                                                                                                   |
+| AI / Multimodal | OpenCode Go (`OCR_MODEL`; current local config `glm-5.3-flash`), Part 4 provider for vision/OCR + structured output (wired through the backend); Google Gemini intended when regional access allows; embeddings not implemented |
+| Speech-to-text  | Deepgram Nova-3 (Cantonese / mixed language)                                                                                                                                                                                    |
+| External        | Google Maps/Places, HKO Open Data + Open-Meteo, TMDB/AniList/trace.moe (optional)                                                                                                                                               |
 
 **Repository layout:** monorepo — `apps/mobile`, `apps/backend`, `packages/shared`, `docs`, `infra`.
 
@@ -49,7 +49,7 @@ User shares a public URL to the app
 - All external HTTP calls go through one wrapper (timeouts, retry/backoff, logging). A request's per-attempt timeout and caller abort stay active while the response body is read, not only until headers arrive.
 - All model output is validated against a schema before use.
 
-**Provider note (30 Nov 2026).** The Part 4 provider for OCR/vision/structured output is OpenCode Go `deepseek-v4.1-flash` (`OCR_PROVIDER=opencode-go`, `OCR_MODEL=deepseek-v4.1-flash`), called through the backend provider adapter. A 30 Nov 2026 smoke test on a synthetic image validated API, image input, and structured output only; the shipping implementation adds strict five-frame coverage, schema validation, private media persistence, and the worker checkpoints. Caption extraction is the deterministic Part 3 parser, not a model capability. Gemini API / Google AI Studio is unavailable in Hong Kong, and OpenRouter cannot serve Google models for this billing region, so Gemini is not currently wired; it remains the intended provider, and the provider abstraction keeps it swappable. Embeddings are not implemented; the embedding provider is decided in Step 5.
+**Provider note (1 Dec 2026).** The Part 4 provider for OCR/vision/structured output is OpenCode Go, with the model selected by `OCR_MODEL` (`OCR_PROVIDER=opencode-go`; current local config: `glm-5.3-flash`), called through the backend provider adapter. It streams one Chat Completions POST per item with `stream: true`, `stream_options.include_usage`, strict `json_schema`, and the existing five-frame coverage/Zod validation. A 1 Dec 2026 provider-level run on the dense Cantonese fixture passed 10/10 streaming attempts with all five frames correct; this is not yet a full app acceptance. The earlier 30 Nov 2026 DeepSeek V4.1 Flash smoke test validated the API/image/structured-output path only and is no longer the default. Caption extraction is the deterministic Part 3 parser, not a model capability. Gemini API / Google AI Studio is unavailable in Hong Kong, and OpenRouter cannot serve Google models for this billing region, so Gemini is not currently wired; it remains the intended provider, and the provider abstraction keeps it swappable. Embeddings are not implemented; the embedding provider is decided in Step 5.
 
 ---
 
@@ -296,7 +296,7 @@ Media-stage failures are terminal `needs_media` with a stable machine reason and
 ### 4.3 Automatic Categorisation & Highlights
 
 - Assign exactly one `content_type` from: `recipe`, `place`, `media`, `generic`. Use `generic` when no other type fits; do not invent new content types.
-- Classification is not implemented yet. The provider abstraction is wired for Part 4 OCR with DeepSeek V4.1 Flash via OpenCode Go; representation/categorisation will reuse it, and Gemini remains intended when accessible.
+- Classification is not implemented yet. The provider abstraction is wired for Part 4 OCR with the configured OpenCode Go model (`OCR_MODEL`); representation/categorisation will reuse it, and Gemini remains intended when accessible.
 - Store fine-grained labels in `labels` (e.g. `japanese_restaurant`, `pasta`); do not store a separate category.
 - Highlights are short key points (e.g. recipe ingredients/steps; venue address/hours).
 - All outputs are user-editable (see 4.6).
@@ -397,7 +397,8 @@ REST under `/api`. All routes require auth unless noted. All responses are JSON 
 
 **Contract rules:**
 
-- Capture is always asynchronous: `POST /capture` persists the item as `queued` and returns `{ itemId, status: 'queued' }` before any media fetch, download, temp cleanup, or model work begins; the client polls `GET /items/:id` for status.
+- Capture is always asynchronous: `POST /capture` persists the item as `queued` and returns `{ itemId, status: 'queued' }` before any media fetch, download, temp cleanup, or model work begins; the client tracks status through `GET /items/:id`.
+- Client status tracking: while the app is active, a single app-wide tracker reads every queued or processing item it knows about (the loaded list plus a newly captured item) about every 2 seconds; it stops and aborts in-flight reads when the app leaves the foreground. Closing the Share sheet does not stop tracking. On return to the foreground the client reloads the list once and resumes. Library rows and an open Detail update from these reads without manual refresh; a 404 stops tracking that item and reloads the list. Transient read failures back off before retrying and do not change the item status. The Detail screen offers a manual status read only when tracking is unavailable or has failed.
 - Intermediate capture completion is exposed through `capture_state`, not new `status` values; `status` stays `queued | processing | done | needs_media | failed`, and terminal non-done statuses carry a reason and next step.
 - Auth: a missing, malformed, invalid, or expired token returns `401 UNAUTHENTICATED`, and the client may refresh the session once. A temporarily unavailable JWKS returns `503 INTERNAL` with `Authentication temporarily unavailable`; this is not a bad session, so the client keeps it and does not refresh or sign out.
 - `GET /items` currently returns one newest-first page of up to 20 items as `{ items, hasMore, nextCursor }`. `hasMore` reports whether older items exist; `nextCursor` is always `null` until cursor pagination ships with search in Step 6. Client-side search and filters cover only this loaded page, and the UI must say more items are not loaded when `hasMore` is true.
