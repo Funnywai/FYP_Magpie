@@ -174,6 +174,7 @@ export function HomeScreen() {
   );
 
   // ListEmptyComponent doubles as the skeleton host while loading.
+  // `undefined` (not `null`) keeps this assignable to RN 0.88's ListEmptyComponent type.
   const empty =
     mode === 'loading' ? (
       <View>
@@ -181,7 +182,7 @@ export function HomeScreen() {
           <SkeletonCard key={i} />
         ))}
       </View>
-    ) : mode === 'error' ? null : (
+    ) : mode === 'error' ? undefined : (
       <EmptyState
         // Items exist but nothing matches: say "no matches" rather than the first-use copy.
         title={noMatch ? s.noMatchTitle : s.emptyTitle}

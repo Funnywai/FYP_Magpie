@@ -18,8 +18,8 @@ Supabase (Postgres) database, with a single set of shared TypeScript types.
 
 | Layer                | Technology            | Version                       | Role                                                                   |
 | -------------------- | --------------------- | ----------------------------- | ---------------------------------------------------------------------- |
-| **Mobile**           | React Native + Expo   | Expo `57.0.26` / RN `0.86.3`  | iOS / Android app                                                      |
-|                      | React                 | `19.2.3`                      | UI framework                                                           |
+| **Mobile**           | React Native + Expo   | Expo `58.1.0` / RN `0.88.1`   | iOS / Android app                                                      |
+|                      | React                 | `19.3.0`                      | UI framework                                                           |
 | **Backend**          | Node.js + TypeScript  | Node `>= 22.13` / TS `~6.0.3` | Server runtime + language                                              |
 |                      | Hono                  | `4.13.12`                     | REST API framework                                                     |
 |                      | @hono/node-server     | `2.1.3`                       | Runs Hono on Node                                                      |
