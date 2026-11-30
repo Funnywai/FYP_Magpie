@@ -19,7 +19,7 @@
 | State management, data fetching | ✅ | ✅ API contract | Yes |
 | Capture pipeline (URL resolve, ffmpeg, media) | | ✅ | |
 | ASR (Deepgram, Cantonese) | | ✅ | |
-| OCR / visual understanding (OpenCode Go DeepSeek V4.1 Flash selected for Part 4; Gemini intended) | | ✅ | |
+| OCR / visual understanding (OpenCode Go GLM-5.3-Flash selected for Part 4; Gemini intended) | | ✅ | |
 | Representation, semantic labels, highlights | | ✅ | |
 | Embedding + pgvector index | | ✅ | |
 | Semantic search API | | ✅ | Agree contract together |
@@ -38,13 +38,13 @@
 
 > **Revised 31 Oct 2026.** The Phase 2 capture prototype was not completed by the end of October and is carried into Phase 3. Phase 3 now spans November–December 2026; Phase 4–6 dates are unchanged.
 >
-> **Status 12 Nov 2026.** Auth E2E is complete (backend + mobile). Phase 3 continues with the capture pipeline and retrieval.
+> **Status 1 Dec 2026.** Auth E2E is complete (backend + mobile). Part 3 and Part 4 capture are implemented, including foreground status tracking; representation and retrieval remain.
 
 | Phase | Tam Yuk Hei (A) | Xu Ka Wai (B) |
 |---|---|---|
 | **1. Planning (Sep)** | Requirements, UX sketches, feature list | System architecture, data model, technical validation |
 | **2. Foundation (Oct) — foundation completed; capture deferred** | App shell, share intake, saved-list UI (mock data) | Monorepo, CI, DB schema + RLS, shared types. Capture pipeline deferred to Phase 3. |
-| **3. Capture + Retrieval (Nov–Dec)** | Search UI, filters, item-detail integration; capture UI states | Auth E2E — completed; Part 3 deterministic caption capture — shipped; ASR/OCR — Part 4 pending; representation, categorisation, highlights, embeddings, vector index, search API |
+| **3. Capture + Retrieval (Nov–Dec)** | Search UI, filters, item-detail integration; capture UI states | Auth E2E — completed; Part 3 deterministic caption capture — shipped; Part 4 ASR/OCR implementation — complete, paid live full-app gate pending; representation, categorisation, highlights, embeddings, vector index, search API |
 | **4. Features (Jan–Feb)** | Map, collections UI, itinerary UI, correction UI | Personalised ranking, itinerary algorithm, weather integration, collections API |
 | **5. Testing (Mar)** | UI polish, running user testing | Performance optimisation, integration testing, bug fixes |
 | **6. Report (Apr)** | Demo app, poster | Data analysis, experimental results, technical report chapters |

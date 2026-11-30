@@ -206,7 +206,9 @@ The following timeline assumes a **one-year academic project** (September to Apr
 >
 > **Status (12 Nov 2026).** Auth E2E is complete (backend + mobile). Capture and item APIs remain for November; representation, embeddings and semantic search for December.
 >
-> **Provider revision (30 Nov 2026).** The Part 4 implementation will use DeepSeek V4.1 Flash through OpenCode Go for OCR/vision/structured output, and Deepgram Nova-3 for speech-to-text. The currently shipped code has deterministic caption capture only; a provider smoke test on a synthetic image passed, but OCR and ASR are not wired. Gemini API / Google AI Studio is unavailable in Hong Kong and OpenRouter blocks Google models for this billing region, so Gemini is not wired at present; it remains the intended provider if access changes, and the provider abstraction keeps it swappable. The embedding provider decision is deferred to Step 5.
+> **Status (1 Dec 2026).** Auth E2E and the Part 3/Part 4 capture paths are implemented, including foreground capture tracking; representation, embeddings and semantic search remain for December.
+>
+> **Provider revision (1 Dec 2026).** The Part 4 implementation uses OpenCode Go `glm-5.3-flash` for streamed OCR/vision/structured output and Deepgram Nova-3 for speech-to-text. The pipeline is wired; a 1 Dec 2026 provider-level run passed 10/10 streaming attempts on the dense Cantonese fixture with all five frames correct, but the full paid app acceptance remains opt-in. Gemini API / Google AI Studio is unavailable in Hong Kong and OpenRouter blocks Google models for this billing region, so Gemini is not wired at present; it remains the intended provider if access changes, and the provider abstraction keeps it swappable. The embedding provider decision is deferred to Step 5.
 
 ---
 
