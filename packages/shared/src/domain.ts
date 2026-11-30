@@ -16,8 +16,13 @@ export type ContentType = 'recipe' | 'place' | 'media' | 'generic';
 export type ItemStatus = 'queued' | 'processing' | 'done' | 'needs_media' | 'failed';
 export type TranscriptStatus = 'pending' | 'processed' | 'not_applicable' | 'skipped';
 
+/** SPEC §4.1 — the fixed capture steps, in pipeline order. */
+export const CAPTURE_STEPS = ['caption', 'transcript', 'ocr'] as const;
+
+export type CaptureStep = (typeof CAPTURE_STEPS)[number];
+
 export interface CaptureState {
-  completedSteps: string[];
+  completedSteps: CaptureStep[];
   failureReason: string | null;
 }
 

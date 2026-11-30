@@ -14,15 +14,12 @@ import type {
   ExtractedField,
   ItemStatus,
   SavedItem,
+  TranscriptSegment,
   Uuid,
 } from './domain.js';
 
 export type ApiErrorCode =
-  | 'UNAUTHENTICATED'
-  | 'FORBIDDEN'
-  | 'NOT_FOUND'
-  | 'VALIDATION_FAILED'
-  | 'INTERNAL';
+  'UNAUTHENTICATED' | 'FORBIDDEN' | 'NOT_FOUND' | 'VALIDATION_FAILED' | 'INTERNAL';
 
 /** Shared error envelope (SPEC §5). */
 export interface ApiError {
@@ -45,7 +42,7 @@ export interface CaptureRequest {
 /** POST /api/capture — returns immediately; client polls GET /items/:id. */
 export interface CaptureResponse {
   itemId: Uuid;
-  status: ItemStatus;
+  status: 'queued';
 }
 
 /** GET /api/items — query is encoded in the URL; this is the response. */
@@ -60,6 +57,7 @@ export interface ListItemsResponse {
 export interface ItemDetailResponse {
   item: SavedItem;
   fields: ExtractedField[];
+  transcript: TranscriptSegment[];
 }
 
 /** PATCH /api/items/:id/fields/:fieldId */
