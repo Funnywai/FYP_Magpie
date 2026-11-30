@@ -67,6 +67,23 @@ Supabase (Postgres) database, with a single set of shared TypeScript types.
 | Home list states | Skeletons while the first result is pending; a first-load failure shows an error with retry; empty appears only after a known empty result. A failed refresh keeps the last successful rows and shows a stale-data banner. The UI notes when older items are not loaded. |
 | Item status copy | `failed` and `needs_media` cards render the stored `status_reason` (localized fallback when absent) plus a next step. This is display only; the capture pipeline is not shipped. |
 
+## Future cost optimisation (not implemented)
+
+These are deferred optimisations, not MVP acceptance requirements. Evaluate them in Phase 5
+(Mar 2027) against the measured duplicate-share rate, provider cost, and capture latency.
+
+- **Per-user dedup:** keyed on the same user + platform + shortcode/media id. Reuse that user's
+  existing derived data instead of re-running capture, ASR, OCR, and embeddings. Stays inside one
+  user's RLS scope. First and lowest-risk optimisation.
+- **Canonical content cache:** keyed on the same public platform content + pipeline version.
+  Process once and let multiple users' items reference or copy the canonical result. Requires
+  cross-user authorisation, reference counting, cache invalidation/TTL, takedown/delete semantics,
+  and a frame strategy (copy per owner first; shared content-addressed frames only later). Later
+  and higher-complexity optimisation.
+
+No schema, API, storage, or worker changes are made now; the current per-item capture path remains
+the MVP.
+
 ## Planned but NOT yet integrated
 
 The following are specified in `SPEC.md` but **not wired up yet** (Phase 3 onward):
