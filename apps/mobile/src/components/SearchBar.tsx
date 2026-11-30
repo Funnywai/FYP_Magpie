@@ -19,7 +19,7 @@ export function SearchBar({ value, onChangeText, placeholder }: Props) {
   const [focused, setFocused] = useState(false);
   return (
     // Extra bottom margin keeps the shadow clear of the next element.
-    <HardShadow radius={radius.input} style={{ marginBottom: hardShadow.rest.y }}>
+    <HardShadow radius={radius.input} grow={false} style={{ marginBottom: hardShadow.rest.y }}>
       <View style={{ minHeight: 48, flexDirection: 'row', alignItems: 'center', paddingLeft: 12, gap: 8, backgroundColor: colors.surface, borderWidth: border.width, borderColor: colors.ink, borderRadius: radius.input }}>
         {focused && (
           <View pointerEvents="none" style={{ position: 'absolute', top: -ring, left: -ring, right: -ring, bottom: -ring, borderWidth: border.focusWidth, borderColor: colors.accentText, borderRadius: radius.input + border.focusOffset }} />

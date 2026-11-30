@@ -203,7 +203,7 @@ export function DetailScreen() {
 
     return (
       <>
-        <HardShadow>
+        <HardShadow grow={false}>
           {/* Decorative 16:9 stand-in; the API does not expose the captured thumbnail. */}
           <Thumb item={toUiItem(item)} ratio={16 / 9} />
         </HardShadow>
