@@ -16,22 +16,23 @@ describe('Part 4 provider configuration', () => {
     );
   });
 
-  it('defaults the OCR provider/model and rejects unsupported values', () => {
-    expect(readOcrProviderConfig({})).toEqual({
+  it('reads the OCR provider/model from env and rejects missing or unsupported providers', () => {
+    expect(readOcrProviderConfig({ OCR_MODEL: 'glm-5.3-flash' })).toEqual({
       provider: 'opencode-go',
-      model: 'deepseek-v4.1-flash',
+      model: 'glm-5.3-flash',
       apiKey: null,
     });
-    expect(() => readOcrProviderConfig({ OCR_PROVIDER: 'gemini' })).toThrow(
-      'OCR_PROVIDER must be opencode-go',
-    );
-    expect(() => readOcrProviderConfig({ OCR_MODEL: 'other-model' })).toThrow(
-      'OCR_MODEL must be deepseek-v4.1-flash',
-    );
+    expect(readOcrProviderConfig({ OCR_MODEL: 'any-vision-model' }).model).toBe('any-vision-model');
+    expect(() => readOcrProviderConfig({})).toThrow('OCR_MODEL is required');
+    expect(() =>
+      readOcrProviderConfig({ OCR_PROVIDER: 'gemini', OCR_MODEL: 'glm-5.3-flash' }),
+    ).toThrow('OCR_PROVIDER must be opencode-go');
   });
 
   it('keeps provider keys optional and backend-only', () => {
-    expect(readOcrProviderConfig({ OPENCODE_GO_API_KEY: 'test-key' }).apiKey).toBe('test-key');
+    expect(
+      readOcrProviderConfig({ OCR_MODEL: 'test-model', OPENCODE_GO_API_KEY: 'test-key' }).apiKey,
+    ).toBe('test-key');
     expect(readAsrProviderConfig({})).toEqual({ apiKey: null });
     expect(readAsrProviderConfig({ DEEPGRAM_API_KEY: 'test-key' })).toEqual({
       apiKey: 'test-key',
