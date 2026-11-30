@@ -265,7 +265,7 @@ describe('createOpenCodeGoOcrClient', () => {
     expect(quota.calls).toHaveLength(1);
   });
 
-  it('returns a typed timeout failure after 60 s-equivalent per-request timeout', async () => {
+  it('returns a typed timeout failure after the configured per-request timeout', async () => {
     const { fetchImpl, calls } = hangingFetch();
 
     const result = await createOpenCodeGoOcrClient(config(fetchImpl), { timeoutMs: 10 })({

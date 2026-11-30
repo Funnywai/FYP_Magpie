@@ -27,7 +27,7 @@ import type {
 export const OPENCODE_GO_COMPLETIONS_URL =
   'https://opencode.ai/inference/go/openai/v1/chat/completions';
 export const OPENCODE_GO_USER_AGENT = 'magpie-backend/1.0';
-export const OPENCODE_GO_REQUEST_TIMEOUT_MS = 60_000;
+export const OPENCODE_GO_REQUEST_TIMEOUT_MS = 90_000;
 export const OCR_MAX_RESPONSE_BYTES = 256 * 1024;
 export const OCR_RESPONSE_SCHEMA_NAME = 'magpie_frame_ocr';
 

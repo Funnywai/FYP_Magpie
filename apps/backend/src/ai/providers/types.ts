@@ -67,7 +67,6 @@ export interface OpenCodeGoOcrConfig {
 }
 
 export interface OpenCodeGoOcrDeps {
-  /** Test seam; production uses 60 s. */
   timeoutMs?: number;
 }
 
