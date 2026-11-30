@@ -50,6 +50,7 @@ export function toUiItem(saved: SavedItem): Item {
       en: strings.en.contentLabel[saved.contentType],
     },
     url: saved.sourceUrl,
+    updatedAt: saved.updatedAt,
     art: 'link',
     gradient: 0,
     relevance: 0,
@@ -59,4 +60,61 @@ export function toUiItem(saved: SavedItem): Item {
     ...(failure ? { failure } : {}),
     saved: true,
   };
+}
+
+/**
+ * Server-derived fields come from `toUiItem`; everything the UI owns (reaction,
+ * saved toggle, loaded detail, thumbnail presentation) survives a refresh.
+ */
+function withLocalState(next: Item, existing: Item): Item {
+  return {
+    ...next,
+    saved: existing.saved,
+    art: existing.art,
+    gradient: existing.gradient,
+    relevance: existing.relevance,
+    fields: existing.fields,
+    transcript: existing.transcript,
+    ...(existing.reaction ? { reaction: existing.reaction } : {}),
+    ...(existing.setting ? { setting: existing.setting } : {}),
+    ...(existing.pin ? { pin: existing.pin } : {}),
+  };
+}
+
+/** Replace a row in place, keeping its local-only UI state, or insert a newly discovered item at the front. */
+export function upsertUiItem(items: readonly Item[], saved: SavedItem): Item[] {
+  const next = toUiItem(saved);
+  const existing = items.find((item) => item.id === saved.id);
+  if (!existing) return [next, ...items];
+  if (isNewer(existing.updatedAt, saved.updatedAt)) return [...items];
+  return items.map((item) => (item.id === saved.id ? withLocalState(next, item) : item));
+}
+
+function toMillis(value: string | undefined): number | null {
+  if (!value) return null;
+  const millis = Date.parse(value);
+  return Number.isNaN(millis) ? null : millis;
+}
+
+/** True only when both timestamps parse and `candidate` is strictly newer. */
+function isNewer(candidate: string | undefined, baseline: string | undefined): boolean {
+  const candidateMillis = toMillis(candidate);
+  const baselineMillis = toMillis(baseline);
+  return candidateMillis !== null && baselineMillis !== null && candidateMillis > baselineMillis;
+}
+
+/**
+ * A list response can be older than a tracker row that already landed. Keep the
+ * newer local row, merge the server-derived one otherwise, and drop rows the
+ * response no longer contains.
+ */
+export function reconcileListItems(current: readonly Item[], savedItems: readonly SavedItem[]): Item[] {
+  const byId = new Map(current.map((item): [string, Item] => [item.id, item]));
+  return savedItems.map((saved) => {
+    const next = toUiItem(saved);
+    const existing = byId.get(saved.id);
+    if (!existing) return next;
+    if (isNewer(existing.updatedAt, saved.updatedAt)) return existing;
+    return withLocalState(next, existing);
+  });
 }

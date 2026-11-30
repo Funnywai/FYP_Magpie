@@ -27,6 +27,7 @@ export type Item = {
   transcriptStatus: TranscriptStatus;
   meta: Loc;
   url: string;
+  updatedAt?: string;
   /** Hand-drawn SVG illustration shown on the thumbnail (see ThumbArt). */
   art: ThumbArtName;
   /** Index into tokens.thumbGradients. */
