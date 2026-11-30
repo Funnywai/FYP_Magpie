@@ -1,3 +1,5 @@
+import { Readable } from 'node:stream';
+
 import {
   captureStateSchema,
   type CaptureState,
@@ -10,6 +12,12 @@ import {
 } from '@magpie/shared';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { createInstagramRunCapture } from '../src/capture/instagram.js';
+import type {
+  InstagramEmbedDeps,
+  PinnedTransport,
+  PinnedTransportResponse,
+} from '../src/capture/instagram-embed.js';
 import {
   createCaptureWorker,
   defaultRunCapture,
@@ -140,6 +148,7 @@ class FakeStore implements CaptureStore {
   beforeClaim: ((row: CaptureScanRow) => void) | null = null;
   beforeRefresh: ((row: CaptureScanRow) => void) | null = null;
   beforeFinish: ((target: CaptureTarget) => void) | null = null;
+  beforeCheckpoint: ((item: SavedItem, progress: CaptureCheckpoint) => void) | null = null;
 
   seed(row: Row): Row {
     this.rows.set(row.id, row);
@@ -212,6 +221,7 @@ class FakeStore implements CaptureStore {
   async checkpoint(item: SavedItem, progress: CaptureCheckpoint): Promise<SavedItem | null> {
     this.checkpointCalls += 1;
     this.events.push(`checkpoint:${item.id}`);
+    this.beforeCheckpoint?.(item, progress);
     if (this.failCheckpointTimes > 0) {
       this.failCheckpointTimes -= 1;
       throw new Error('checkpoint transport failed');
@@ -220,10 +230,16 @@ class FakeStore implements CaptureStore {
     if (!existing || existing.status !== 'processing' || existing.updatedAt !== item.updatedAt) {
       return null;
     }
-    existing.captureState = {
+    const previous = captureStateSchema.parse(existing.captureState);
+    const state: CaptureState = {
       completedSteps: [...progress.completedSteps],
       failureReason: null,
     };
+    const used = progress.embedRequestsUsed ?? previous.embedRequestsUsed;
+    if (used !== undefined) state.embedRequestsUsed = used;
+    const unresolved = progress.embedAttemptUnresolved ?? previous.embedAttemptUnresolved;
+    if (unresolved !== undefined) state.embedAttemptUnresolved = unresolved;
+    existing.captureState = state;
     existing.transcriptStatus = progress.transcriptStatus;
     if (progress.title !== undefined) existing.title = progress.title;
     if (progress.caption !== undefined) existing.caption = progress.caption;
@@ -315,40 +331,42 @@ function makeWorker(runCapture: RunCapture, intervalMs?: number): CaptureWorker 
   return createCaptureWorker({ store, runCapture, intervalMs: intervalMs ?? 1_000_000 });
 }
 
+function embedHtml(mediaType: 'GraphImage' | 'GraphVideo' | null, caption: string | null): string {
+  const media = mediaType === null ? '' : `<div data-media-type="${mediaType}"></div>`;
+  const text =
+    caption === null
+      ? ''
+      : `<script>{"edge_media_to_caption":{"edges":[{"node":{"text":${JSON.stringify(caption)}}}]}}</script>`;
+  return `<html><head>${media}</head><body>${text}</body></html>`;
+}
+
+function embedResponse(status: number, html = ''): PinnedTransportResponse {
+  return { status, headers: {}, body: Readable.from([Buffer.from(html)]) };
+}
+
+function embedTransport(responses: PinnedTransportResponse[]): PinnedTransport {
+  let index = 0;
+  return async () => {
+    const response = responses[index];
+    index += 1;
+    if (!response) throw new Error('unexpected extra embed request');
+    return response;
+  };
+}
+
+function instagramRunner(
+  transport: PinnedTransport,
+  parsePost?: InstagramEmbedDeps['parsePost'],
+): RunCapture {
+  return createInstagramRunCapture({
+    resolveAddresses: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport,
+    sleep: async () => undefined,
+    parsePost,
+  });
+}
+
 describe('defaultRunCapture', () => {
-  it('reports an unsupported Instagram path as unsupported_url', async () => {
-    const checkpoint = vi.fn(async (_progress: CaptureCheckpoint) => undefined);
-
-    const outcome = await defaultRunCapture(
-      savedItem({ sourcePlatform: 'instagram', sourceUrl: 'https://www.instagram.com/explore/x' }),
-      checkpoint,
-    );
-
-    expect(outcome).toEqual({
-      kind: 'failed',
-      failureReason: 'unsupported_url',
-      statusReason: 'Share a direct Instagram reel or post link and try again.',
-    });
-    expect(checkpoint).not.toHaveBeenCalled();
-  });
-
-  it('reports a supported Instagram reel as capture_not_implemented without faking progress', async () => {
-    const checkpoint = vi.fn(async (_progress: CaptureCheckpoint) => undefined);
-
-    const outcome = await defaultRunCapture(
-      savedItem({ sourcePlatform: 'instagram', sourceUrl: 'https://www.instagram.com/reel/abc' }),
-      checkpoint,
-    );
-
-    expect(outcome).toEqual({
-      kind: 'failed',
-      failureReason: 'capture_not_implemented',
-      statusReason:
-        'Capture processing is not available yet. Save the link again once capture is available.',
-    });
-    expect(checkpoint).not.toHaveBeenCalled();
-  });
-
   it('reports any non-Instagram item as capture_not_implemented', async () => {
     const outcome = await defaultRunCapture(
       savedItem({ sourcePlatform: 'youtube', sourceUrl: 'https://www.instagram.com/reel/abc' }),
@@ -359,6 +377,463 @@ describe('defaultRunCapture', () => {
     if (outcome.kind === 'failed') {
       expect(outcome.failureReason).toBe('capture_not_implemented');
     }
+  });
+});
+
+describe('Instagram caption runner', () => {
+  it('captures an image caption as done/not_applicable with one reserved request', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    const worker = makeWorker(
+      instagramRunner(
+        embedTransport([embedResponse(200, embedHtml('GraphImage', 'A noodle bowl'))]),
+      ),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('done');
+    expect(row.statusReason).toBeNull();
+    expect(row.transcriptStatus).toBe('not_applicable');
+    expect(row.caption).toBe('A noodle bowl');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('captures a video caption as done/skipped', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    const worker = makeWorker(
+      instagramRunner(
+        embedTransport([embedResponse(200, embedHtml('GraphVideo', 'A reel caption'))]),
+      ),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('done');
+    expect(row.transcriptStatus).toBe('skipped');
+    expect(row.caption).toBe('A reel caption');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('captures a post-page fallback caption after an embed shell', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    const worker = makeWorker(
+      instagramRunner(
+        embedTransport([
+          embedResponse(200, embedHtml(null, null)),
+          embedResponse(200, '<html>post</html>'),
+        ]),
+        () => ({ caption: 'Fallback caption', mediaType: 'GraphVideo', carousel: false }),
+      ),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('done');
+    expect(row.transcriptStatus).toBe('skipped');
+    expect(row.caption).toBe('Fallback caption');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed: 2,
+    });
+  });
+
+  it('maps a post-page carousel to a readable unsupported_media_type failure', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    const worker = makeWorker(
+      instagramRunner(
+        embedTransport([
+          embedResponse(200, embedHtml(null, null)),
+          embedResponse(200, '<html>post</html>'),
+        ]),
+        () => ({ caption: 'Carousel caption', mediaType: null, carousel: true }),
+      ),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('failed');
+    expect(row.statusReason).toBe(
+      'This Instagram post type is not supported yet. Share a single image or reel instead.',
+    );
+    expect(row.captureState).toEqual({
+      completedSteps: [],
+      failureReason: 'unsupported_media_type',
+      embedRequestsUsed: 2,
+    });
+    expect(row.caption).toBeNull();
+  });
+
+  it('maps an unavailable post to a readable terminal failure', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    const worker = makeWorker(instagramRunner(embedTransport([embedResponse(404)])));
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('failed');
+    expect(row.statusReason).toBe(
+      'Instagram did not make this post available. Check that the link opens publicly and share it again.',
+    );
+    expect(row.captureState).toEqual({
+      completedSteps: [],
+      failureReason: 'embed_unavailable',
+      embedRequestsUsed: 1,
+    });
+    expect(row.caption).toBeNull();
+  });
+
+  it('maps a missing caption to a readable terminal failure without progress', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    const worker = makeWorker(
+      instagramRunner(embedTransport([embedResponse(200, embedHtml('GraphImage', null))])),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('failed');
+    expect(row.statusReason).toBe(
+      'Magpie could not read a caption from this Instagram post. Try sharing another public post or reel.',
+    );
+    expect(row.captureState).toEqual({
+      completedSteps: [],
+      failureReason: 'caption_missing',
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('rejects unknown media type evidence instead of guessing from the path', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    const worker = makeWorker(
+      instagramRunner(embedTransport([embedResponse(200, embedHtml(null, 'A caption'))])),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('failed');
+    expect(row.captureState).toEqual({
+      completedSteps: [],
+      failureReason: 'embed_media_type_unsupported',
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('rejects a valid Instagram URL with no shortcode before any network work', async () => {
+    store.seed(makeRow({ id: 'a', sourceUrl: 'https://www.instagram.com/explore/x' }));
+    let sends = 0;
+    const transport: PinnedTransport = async () => {
+      sends += 1;
+      return embedResponse(200, embedHtml('GraphImage', 'never'));
+    };
+
+    const worker = makeWorker(instagramRunner(transport));
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('failed');
+    expect(row.captureState).toEqual({ completedSteps: [], failureReason: 'unsupported_url' });
+    expect(sends).toBe(0);
+  });
+
+  it('leaves non-Instagram platforms on capture_not_implemented', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        sourcePlatform: 'youtube',
+        sourceUrl: 'https://www.youtube.com/watch?v=abc',
+      }),
+    );
+
+    const worker = makeWorker(instagramRunner(embedTransport([])));
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('failed');
+    expect(row.captureState).toEqual({
+      completedSteps: [],
+      failureReason: 'capture_not_implemented',
+    });
+  });
+
+  it('resumes from a partial budget, starts at the canonical URL, and preserves the counter', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        captureState: {
+          completedSteps: [],
+          failureReason: null,
+          embedRequestsUsed: 1,
+          embedAttemptUnresolved: false,
+        },
+      }),
+    );
+
+    const paths: string[] = [];
+    const transport: PinnedTransport = async (request) => {
+      paths.push(request.path);
+      return embedResponse(200, embedHtml('GraphVideo', 'Resumed caption'));
+    };
+
+    const worker = makeWorker(instagramRunner(transport));
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(paths).toEqual(['/reel/abc123/embed/captioned/']);
+    expect(row.status).toBe('done');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed: 2,
+    });
+  });
+
+  it('fails closed from an unresolved reservation without DNS or HTTP', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        captureState: {
+          completedSteps: [],
+          failureReason: null,
+          embedRequestsUsed: 1,
+          embedAttemptUnresolved: true,
+        },
+      }),
+    );
+
+    let sends = 0;
+    let lookups = 0;
+    const runner = createInstagramRunCapture({
+      resolveAddresses: async () => {
+        lookups += 1;
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      transport: async () => {
+        sends += 1;
+        return embedResponse(200, embedHtml('GraphImage', 'never'));
+      },
+      sleep: async () => undefined,
+    });
+
+    const worker = makeWorker(runner);
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(sends).toBe(0);
+    expect(lookups).toBe(0);
+    expect(row.status).toBe('failed');
+    expect(row.statusReason).toBe(
+      'Instagram capture could not finish. Check that the link is public and share it again.',
+    );
+    expect(row.captureState).toEqual({
+      completedSteps: [],
+      failureReason: 'embed_interrupted',
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('does not fetch after a completed caption checkpoint', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        caption: 'Saved caption',
+        transcriptStatus: 'skipped',
+        captureState: {
+          completedSteps: ['caption'],
+          failureReason: null,
+          embedRequestsUsed: 2,
+        },
+      }),
+    );
+
+    let sends = 0;
+    let lookups = 0;
+    const runner = createInstagramRunCapture({
+      resolveAddresses: async () => {
+        lookups += 1;
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      transport: async () => {
+        sends += 1;
+        return embedResponse(200, embedHtml('GraphVideo', 'never'));
+      },
+      sleep: async () => undefined,
+    });
+
+    const worker = makeWorker(runner);
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(sends).toBe(0);
+    expect(lookups).toBe(0);
+    expect(row.status).toBe('done');
+    expect(row.transcriptStatus).toBe('skipped');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed: 2,
+    });
+  });
+
+  it('fails an inconsistent caption checkpoint instead of fetching again', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        caption: null,
+        transcriptStatus: 'skipped',
+        captureState: {
+          completedSteps: ['caption'],
+          failureReason: null,
+          embedRequestsUsed: 1,
+        },
+      }),
+    );
+
+    let sends = 0;
+    const worker = makeWorker(
+      instagramRunner(async () => {
+        sends += 1;
+        return embedResponse(200, embedHtml('GraphVideo', 'never'));
+      }),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(sends).toBe(0);
+    expect(row.status).toBe('failed');
+    expect(row.statusReason).toBe(
+      'The saved caption could not be recovered. Try sharing the link again.',
+    );
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: 'caption_checkpoint_invalid',
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('does not fetch when resuming with an exhausted budget', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        captureState: {
+          completedSteps: [],
+          failureReason: null,
+          embedRequestsUsed: 3,
+          embedAttemptUnresolved: false,
+        },
+      }),
+    );
+
+    let sends = 0;
+    const worker = makeWorker(
+      instagramRunner(async () => {
+        sends += 1;
+        return embedResponse(200, embedHtml('GraphImage', 'never'));
+      }),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(sends).toBe(0);
+    expect(row.status).toBe('failed');
+    expect(row.captureState).toEqual({
+      completedSteps: [],
+      failureReason: 'embed_budget_exhausted',
+      embedRequestsUsed: 3,
+    });
+  });
+
+  it('issues zero GETs on restart after a body was received but the caption was not saved', async () => {
+    store.seed(makeRow({ id: 'a' }));
+
+    let firstSends = 0;
+    const firstTransport: PinnedTransport = async () => {
+      firstSends += 1;
+      return embedResponse(200, embedHtml('GraphImage', 'Body that will be lost'));
+    };
+    store.beforeCheckpoint = (_item, progress) => {
+      if (progress.caption !== undefined) throw new Error('caption write failed');
+    };
+
+    const firstWorker = makeWorker(instagramRunner(firstTransport));
+    firstWorker.wake();
+    await firstWorker.drain();
+
+    expect(firstSends).toBe(1);
+    expect(store.row('a').status).toBe('processing');
+    expect(store.row('a').captureState).toEqual({
+      completedSteps: [],
+      failureReason: null,
+      embedRequestsUsed: 1,
+      embedAttemptUnresolved: true,
+    });
+
+    store.beforeCheckpoint = null;
+    let replacementSends = 0;
+    let replacementLookups = 0;
+    const replacement = makeWorker(
+      createInstagramRunCapture({
+        resolveAddresses: async () => {
+          replacementLookups += 1;
+          return [{ address: '93.184.216.34', family: 4 }];
+        },
+        transport: async () => {
+          replacementSends += 1;
+          return embedResponse(200, embedHtml('GraphImage', 'must not be fetched'));
+        },
+        sleep: async () => undefined,
+      }),
+    );
+
+    replacement.wake();
+    await replacement.drain();
+
+    expect(replacementSends).toBe(0);
+    expect(replacementLookups).toBe(0);
+    const row = store.row('a');
+    expect(row.status).toBe('failed');
+    expect(row.statusReason).toBe(
+      'Instagram capture could not finish. Check that the link is public and share it again.',
+    );
+    expect(row.captureState).toEqual({
+      completedSteps: [],
+      failureReason: 'embed_interrupted',
+      embedRequestsUsed: 1,
+    });
   });
 });
 
@@ -459,6 +934,154 @@ describe('partial progress on restart', () => {
       completedSteps: ['caption'],
       failureReason: 'provider_error',
     });
+  });
+});
+
+describe('embed request budget checkpoints', () => {
+  it('persists a reservation and keeps the counter while dropping the marker at terminal', async () => {
+    store.seed(makeRow({ id: 'a' }));
+
+    const runner: RunCapture = async (_item, checkpoint) => {
+      await checkpoint({
+        completedSteps: [],
+        transcriptStatus: 'pending',
+        embedRequestsUsed: 1,
+        embedAttemptUnresolved: true,
+      });
+      return {
+        kind: 'failed',
+        failureReason: 'provider_error',
+        statusReason: 'Capture processing failed. Try sharing the link again.',
+      };
+    };
+
+    const worker = makeWorker(runner);
+    worker.wake();
+    await worker.drain();
+
+    expect(store.row('a').captureState).toEqual({
+      completedSteps: [],
+      failureReason: 'provider_error',
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('preserves an omitted counter and resolves the marker without touching it', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        captureState: {
+          completedSteps: [],
+          failureReason: null,
+          embedRequestsUsed: 1,
+          embedAttemptUnresolved: true,
+        },
+      }),
+    );
+
+    let seen: CaptureState | null = null;
+    const runner: RunCapture = async (item, checkpoint) => {
+      seen = item.captureState;
+      await checkpoint({
+        completedSteps: [],
+        transcriptStatus: 'pending',
+        embedAttemptUnresolved: false,
+      });
+      await checkpoint({
+        completedSteps: ['caption'],
+        transcriptStatus: 'not_applicable',
+        caption: 'hello',
+      });
+      return { kind: 'done', mode: 'caption_only_image' };
+    };
+
+    const worker = makeWorker(runner);
+    worker.wake();
+    await worker.drain();
+
+    expect(seen).toEqual({
+      completedSteps: [],
+      failureReason: null,
+      embedRequestsUsed: 1,
+      embedAttemptUnresolved: true,
+    });
+    expect(store.row('a').captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('rejects a budget jump, a decrease, and a marker without a reservation', async () => {
+    const attempts: Array<[number | undefined, boolean | undefined]> = [
+      [2, true],
+      [-1, true],
+      [1, undefined],
+      [undefined, true],
+    ];
+
+    for (const [used, unresolved] of attempts) {
+      store = new FakeStore();
+      store.seed(makeRow({ id: 'a', status: 'processing' }));
+
+      let rejected = false;
+      const runner: RunCapture = async (_item, checkpoint) => {
+        try {
+          await checkpoint({
+            completedSteps: [],
+            transcriptStatus: 'pending',
+            embedRequestsUsed: used,
+            embedAttemptUnresolved: unresolved,
+          });
+        } catch {
+          rejected = true;
+        }
+        return {
+          kind: 'failed',
+          failureReason: 'provider_error',
+          statusReason: 'Capture processing failed. Try sharing the link again.',
+        };
+      };
+
+      const worker = makeWorker(runner);
+      worker.wake();
+      await worker.drain();
+
+      expect(rejected).toBe(true);
+      expect(store.checkpointCalls).toBe(0);
+      expect(store.row('a').captureState).toEqual({
+        completedSteps: [],
+        failureReason: 'provider_error',
+      });
+    }
+  });
+
+  it('treats an out-of-range stored budget as invalid state without running capture', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        captureState: { completedSteps: [], failureReason: null, embedRequestsUsed: 4 },
+      }),
+    );
+    let runs = 0;
+    const runner: RunCapture = async () => {
+      runs += 1;
+      return {
+        kind: 'failed',
+        failureReason: 'provider_error',
+        statusReason: 'Capture processing failed. Try sharing the link again.',
+      };
+    };
+
+    const worker = makeWorker(runner);
+    worker.wake();
+    await worker.drain();
+
+    expect(runs).toBe(0);
+    expect(store.finishInvalidCalls).toHaveLength(1);
+    expect(store.row('a').status).toBe('failed');
   });
 });
 

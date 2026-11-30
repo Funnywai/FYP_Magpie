@@ -9,6 +9,7 @@ import { serve } from '@hono/node-server';
 
 import { createApp } from './app.js';
 import { initAuth, requireAuth } from './auth/require-auth.js';
+import { createInstagramRunCapture } from './capture/instagram.js';
 import { sweepTempRoot } from './capture/sweep-temp.js';
 import { createCaptureWorker, defaultRunCapture } from './capture/worker.js';
 import { createSupabaseCaptureStore } from './db/capture.js';
@@ -19,7 +20,14 @@ initAuth();
 
 // Fail fast if SUPABASE_SERVICE_ROLE_KEY is missing. The key is never logged.
 const store = createSupabaseCaptureStore();
-const worker = createCaptureWorker({ store, runCapture: defaultRunCapture });
+const instagramRunCapture = createInstagramRunCapture();
+const worker = createCaptureWorker({
+  store,
+  runCapture: (item, checkpoint) =>
+    item.sourcePlatform === 'instagram'
+      ? instagramRunCapture(item, checkpoint)
+      : defaultRunCapture(item, checkpoint),
+});
 
 const port = Number(process.env.PORT ?? 8787);
 

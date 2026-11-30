@@ -4,12 +4,14 @@
  * Enabled only with `MAGPIE_DB_TEST=1`. Missing credentials, a non-loopback
  * host, or an unreachable stack is a failure, never a silent skip.
  *
- * Only `MAGPIE_DB_TEST` is read at module import. Every Supabase credential and
- * every client/server is created inside `beforeAll`, so the default test run
- * (where this suite is skipped) touches no env values or network.
+ * Only `MAGPIE_DB_TEST` and `MAGPIE_IG_E2E` are read at module import. Every
+ * Supabase credential and every client/server is created inside `beforeAll`, so
+ * the default test run (where this suite is skipped) touches no env values or
+ * network.
  */
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { Readable } from 'node:stream';
 
 import { serve, type ServerType } from '@hono/node-server';
 import type { CaptureState, CaptureStep, SavedItem, TranscriptStatus } from '@magpie/shared';
@@ -19,6 +21,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { createApp } from '../src/app.js';
 import { createRequireAuth } from '../src/auth/require-auth.js';
 import { InvalidTokenError } from '../src/auth/verify.js';
+import { createInstagramRunCapture } from '../src/capture/instagram.js';
+import type { PinnedTransport, PinnedTransportResponse } from '../src/capture/instagram-embed.js';
 import {
   createCaptureWorker,
   type CaptureCompletionMode,
@@ -39,6 +43,8 @@ import { httpFetch } from '../src/http.js';
 import type { CaptureDeps, CaptureQueue } from '../src/routes/capture.js';
 
 const dbTestEnabled = process.env.MAGPIE_DB_TEST === '1';
+const liveTestEnabled = process.env.MAGPIE_IG_E2E === '1';
+const LIVE_TEST_TIMEOUT_MS = 30_000;
 
 const FIXTURE_SOURCE_URL = 'https://www.instagram.com/reel/integration-fixture';
 const FIXTURE_CAPTURE_STATE: CaptureState = {
@@ -71,6 +77,8 @@ interface DetailBody {
     status: string;
     transcriptStatus: string;
     title: string | null;
+    caption: string | null;
+    statusReason: string | null;
     captureState: CaptureState | null;
   };
   fields: Array<{ fieldName: string; fieldValue: string | null; evidenceSource: string }>;
@@ -169,6 +177,12 @@ function requiredEnv(name: string): string {
   return value;
 }
 
+function requiredLiveEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) throw new Error(`${name} is required when MAGPIE_IG_E2E=1`);
+  return value;
+}
+
 /** Refuse to create fixtures anywhere but the local loopback stack. */
 function parseLoopbackUrl(raw: string): URL {
   let url: URL;
@@ -258,11 +272,15 @@ async function pendingFixtureItemIds(): Promise<string[]> {
 }
 
 async function seedQueuedItem(userId: string): Promise<string> {
+  return seedQueuedItemWithUrl(userId, `https://www.instagram.com/reel/${randomUUID()}`);
+}
+
+async function seedQueuedItemWithUrl(userId: string, sourceUrl: string): Promise<string> {
   const id = randomUUID();
   const { error } = await service.from('saved_items').insert({
     id,
     user_id: userId,
-    source_url: `https://www.instagram.com/reel/${id}`,
+    source_url: sourceUrl,
     source_platform: 'instagram',
     content_type: 'media',
     status: 'queued',
@@ -453,6 +471,54 @@ async function bestEffort(operation: () => PromiseLike<unknown>): Promise<void> 
 }
 
 const describeDb = describe.runIf(dbTestEnabled);
+
+if (liveTestEnabled && !dbTestEnabled) {
+  describe('MAGPIE_IG_E2E preconditions', () => {
+    it('requires MAGPIE_DB_TEST=1', () => {
+      throw new Error('MAGPIE_IG_E2E=1 requires MAGPIE_DB_TEST=1');
+    });
+  });
+}
+
+function embedHtml(mediaType: 'GraphImage' | 'GraphVideo', caption: string): string {
+  return `<html><head><div data-media-type="${mediaType}"></div></head><body><script>{"edge_media_to_caption":{"edges":[{"node":{"text":${JSON.stringify(caption)}}}]}}</script></body></html>`;
+}
+
+function embedResponse(status: number, html = ''): PinnedTransportResponse {
+  return { status, headers: {}, body: Readable.from([Buffer.from(html)]) };
+}
+
+function fakeEmbedRunner(transport: PinnedTransport): RunCapture {
+  return createInstagramRunCapture({
+    resolveAddresses: async () => [{ address: '93.184.216.34', family: 4 }],
+    transport,
+    sleep: async () => undefined,
+  });
+}
+
+async function pollDetail(itemId: string, token: string): Promise<DetailBody> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await api(`/api/items/${itemId}`, token);
+    if (response.status !== 200) {
+      throw new Error(`detail ${itemId} returned ${response.status}`);
+    }
+    const body = (await response.json()) as DetailBody;
+    if (body.item.status !== 'queued' && body.item.status !== 'processing') return body;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`item ${itemId} did not settle`);
+}
+
+async function expectNoChildRows(itemId: string): Promise<void> {
+  for (const table of [
+    'transcript_segments',
+    'extracted_fields',
+    'embedding_chunks',
+    'media_assets',
+  ]) {
+    expect(await countRows(table, 'item_id', itemId)).toBe(0);
+  }
+}
 
 describeDb('capture items against real Supabase', () => {
   beforeAll(async () => {
@@ -646,6 +712,371 @@ describeDb('capture items against real Supabase', () => {
         insertImpl = insertCaptureForUser;
       }
     });
+  });
+
+  describe('Instagram caption capture end to end', () => {
+    it('returns 202 first, persists the reservation before the GET, and serves the caption via owner detail', async () => {
+      const gate = deferred<void>();
+      const entered = deferred<void>();
+      const worker = createTestWorker(
+        fakeEmbedRunner(async () => {
+          entered.resolve();
+          await gate.promise;
+          return embedResponse(200, embedHtml('GraphImage', 'Integration caption'));
+        }),
+      );
+      queueTarget = worker;
+      insertImpl = async (token, input) => {
+        const id = await insertCaptureForUser(token, input);
+        trackItem(id);
+        return id;
+      };
+
+      try {
+        const sourceUrl =
+          'https://www.instagram.com/reel/integration-real-caption/?rpxt=tracking#comments';
+        const response = await api('/api/capture', owner.token, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: sourceUrl }),
+        });
+
+        expect(response.status).toBe(202);
+        const body = (await response.json()) as { itemId: string; status: string };
+        expect(body.status).toBe('queued');
+
+        await entered.promise;
+        const reserved = await readItem(body.itemId);
+        expect(reserved.status).toBe('processing');
+        expect(reserved.capture_state).toEqual({
+          completedSteps: [],
+          failureReason: null,
+          embedRequestsUsed: 1,
+          embedAttemptUnresolved: true,
+        });
+
+        gate.resolve();
+        await worker.drain();
+
+        const detail = await pollDetail(body.itemId, owner.token);
+        expect(detail.item.status).toBe('done');
+        expect(detail.item.statusReason).toBeNull();
+        expect(detail.item.transcriptStatus).toBe('not_applicable');
+        expect(detail.item.caption).toBe('Integration caption');
+        expect(detail.item.sourceUrl).toBe(sourceUrl);
+        expect(detail.item.captureState).toEqual({
+          completedSteps: ['caption'],
+          failureReason: null,
+          embedRequestsUsed: 1,
+        });
+        expect(detail.fields).toEqual([]);
+        expect(detail.transcript).toEqual([]);
+        await expectNoChildRows(body.itemId);
+      } finally {
+        gate.resolve();
+        await worker.drain().catch(() => undefined);
+        stopTestWorker(worker);
+        queueTarget = null;
+        insertImpl = insertCaptureForUser;
+      }
+    });
+
+    it('persists a readable failure with the budget and no fabricated child progress', async () => {
+      const itemId = await seedQueuedItemWithUrl(
+        owner.id,
+        'https://www.instagram.com/reel/integration-unavailable',
+      );
+      const worker = createTestWorker(fakeEmbedRunner(async () => embedResponse(404)));
+
+      try {
+        await worker.drain();
+      } finally {
+        stopTestWorker(worker);
+      }
+
+      const detail = await pollDetail(itemId, owner.token);
+      expect(detail.item.status).toBe('failed');
+      expect(detail.item.statusReason).toBe(
+        'Instagram did not make this post available. Check that the link opens publicly and share it again.',
+      );
+      expect(detail.item.captureState).toEqual({
+        completedSteps: [],
+        failureReason: 'embed_unavailable',
+        embedRequestsUsed: 1,
+      });
+      expect(detail.fields).toEqual([]);
+      expect(detail.transcript).toEqual([]);
+      await expectNoChildRows(itemId);
+    });
+
+    it('fails closed on an unresolved reservation after a restart with zero GETs', async () => {
+      const itemId = await seedProcessingItem(owner.id, {
+        completedSteps: [],
+        failureReason: null,
+        embedRequestsUsed: 1,
+        embedAttemptUnresolved: true,
+      });
+
+      let sends = 0;
+      const worker = createTestWorker(
+        fakeEmbedRunner(async () => {
+          sends += 1;
+          return embedResponse(200, embedHtml('GraphImage', 'must not be fetched'));
+        }),
+      );
+
+      try {
+        await worker.drain();
+      } finally {
+        stopTestWorker(worker);
+      }
+
+      expect(sends).toBe(0);
+      const row = await readItem(itemId);
+      expect(row.status).toBe('failed');
+      expect(row.status_reason).toBe(
+        'Instagram capture could not finish. Check that the link is public and share it again.',
+      );
+      expect(row.capture_state).toEqual({
+        completedSteps: [],
+        failureReason: 'embed_interrupted',
+        embedRequestsUsed: 1,
+      });
+    });
+
+    it('finishes a durable caption checkpoint after a restart with zero GETs', async () => {
+      const itemId = await seedProcessingItem(owner.id, {
+        completedSteps: ['caption'],
+        failureReason: null,
+        embedRequestsUsed: 2,
+      });
+      const updated = await service
+        .from('saved_items')
+        .update({ caption: 'Saved integration caption', transcript_status: 'skipped' })
+        .eq('id', itemId);
+      if (updated.error) throw new Error(`caption seed failed: ${updated.error.message}`);
+
+      let sends = 0;
+      const worker = createTestWorker(
+        fakeEmbedRunner(async () => {
+          sends += 1;
+          return embedResponse(200, embedHtml('GraphVideo', 'must not be fetched'));
+        }),
+      );
+
+      try {
+        await worker.drain();
+      } finally {
+        stopTestWorker(worker);
+      }
+
+      expect(sends).toBe(0);
+      const detail = await pollDetail(itemId, owner.token);
+      expect(detail.item.status).toBe('done');
+      expect(detail.item.transcriptStatus).toBe('skipped');
+      expect(detail.item.caption).toBe('Saved integration caption');
+      expect(detail.item.captureState).toEqual({
+        completedSteps: ['caption'],
+        failureReason: null,
+        embedRequestsUsed: 2,
+      });
+      await expectNoChildRows(itemId);
+    });
+
+    it('resumes a resolved partial budget through the real JSONB store at the canonical URL', async () => {
+      const itemId = await seedProcessingItem(owner.id, {
+        completedSteps: [],
+        failureReason: null,
+        embedRequestsUsed: 2,
+        embedAttemptUnresolved: false,
+      });
+
+      const paths: string[] = [];
+      const worker = createTestWorker(
+        createInstagramRunCapture({
+          resolveAddresses: async () => [{ address: '93.184.216.34', family: 4 }],
+          transport: async (request) => {
+            paths.push(request.path);
+            return embedResponse(200, embedHtml('GraphVideo', 'Resumed integration caption'));
+          },
+          sleep: async () => undefined,
+        }),
+      );
+
+      try {
+        await worker.drain();
+      } finally {
+        stopTestWorker(worker);
+      }
+
+      expect(paths).toEqual([`/reel/${itemId}/embed/captioned/`]);
+      const detail = await pollDetail(itemId, owner.token);
+      expect(detail.item.status).toBe('done');
+      expect(detail.item.transcriptStatus).toBe('skipped');
+      expect(detail.item.caption).toBe('Resumed integration caption');
+      expect(detail.item.captureState).toEqual({
+        completedSteps: ['caption'],
+        failureReason: null,
+        embedRequestsUsed: 3,
+      });
+      await expectNoChildRows(itemId);
+    });
+  });
+
+  describe.runIf(liveTestEnabled)('live Instagram fixtures', () => {
+    beforeAll(() => {
+      requiredLiveEnv('MAGPIE_IG_IMAGE_URL');
+      requiredLiveEnv('MAGPIE_IG_VIDEO_URL');
+      requiredLiveEnv('MAGPIE_IG_FAILURE_URL');
+      requiredLiveEnv('MAGPIE_IG_FALLBACK_REEL_URL');
+      requiredLiveEnv('MAGPIE_IG_CAROUSEL_URL');
+    });
+
+    it(
+      'captures a public image as done/not_applicable with a caption-only budget',
+      { timeout: LIVE_TEST_TIMEOUT_MS },
+      async () => {
+        const itemId = await seedQueuedItemWithUrl(
+          owner.id,
+          requiredLiveEnv('MAGPIE_IG_IMAGE_URL'),
+        );
+        const worker = createTestWorker(createInstagramRunCapture());
+
+        try {
+          await worker.drain();
+        } finally {
+          stopTestWorker(worker);
+        }
+
+        const detail = await pollDetail(itemId, owner.token);
+        expect(detail.item.status).toBe('done');
+        expect(detail.item.transcriptStatus).toBe('not_applicable');
+        expect(detail.item.caption?.trim().length ?? 0).toBeGreaterThan(0);
+        expect(detail.item.captureState?.completedSteps).toEqual(['caption']);
+        const used = detail.item.captureState?.embedRequestsUsed ?? 0;
+        expect(used).toBeGreaterThanOrEqual(1);
+        expect(used).toBeLessThanOrEqual(3);
+        await expectNoChildRows(itemId);
+      },
+    );
+
+    it(
+      'captures a public reel as done/skipped with a caption-only budget',
+      { timeout: LIVE_TEST_TIMEOUT_MS },
+      async () => {
+        const itemId = await seedQueuedItemWithUrl(
+          owner.id,
+          requiredLiveEnv('MAGPIE_IG_VIDEO_URL'),
+        );
+        const worker = createTestWorker(createInstagramRunCapture());
+
+        try {
+          await worker.drain();
+        } finally {
+          stopTestWorker(worker);
+        }
+
+        const detail = await pollDetail(itemId, owner.token);
+        expect(detail.item.status).toBe('done');
+        expect(detail.item.transcriptStatus).toBe('skipped');
+        expect(detail.item.caption?.trim().length ?? 0).toBeGreaterThan(0);
+        expect(detail.item.captureState?.completedSteps).toEqual(['caption']);
+        const used = detail.item.captureState?.embedRequestsUsed ?? 0;
+        expect(used).toBeGreaterThanOrEqual(1);
+        expect(used).toBeLessThanOrEqual(3);
+        await expectNoChildRows(itemId);
+      },
+    );
+
+    it(
+      'falls back to the post page for a public reel shell as done/skipped',
+      { timeout: LIVE_TEST_TIMEOUT_MS },
+      async () => {
+        const itemId = await seedQueuedItemWithUrl(
+          owner.id,
+          requiredLiveEnv('MAGPIE_IG_FALLBACK_REEL_URL'),
+        );
+        const worker = createTestWorker(createInstagramRunCapture());
+
+        try {
+          await worker.drain();
+        } finally {
+          stopTestWorker(worker);
+        }
+
+        const detail = await pollDetail(itemId, owner.token);
+        expect(detail.item.status).toBe('done');
+        expect(detail.item.transcriptStatus).toBe('skipped');
+        expect(detail.item.caption?.trim().length ?? 0).toBeGreaterThan(0);
+        expect(detail.item.captureState?.completedSteps).toEqual(['caption']);
+        const used = detail.item.captureState?.embedRequestsUsed ?? 0;
+        expect(used).toBeGreaterThanOrEqual(2);
+        expect(used).toBeLessThanOrEqual(3);
+        await expectNoChildRows(itemId);
+      },
+    );
+
+    it(
+      'rejects a public carousel post page as unsupported_media_type',
+      { timeout: LIVE_TEST_TIMEOUT_MS },
+      async () => {
+        const itemId = await seedQueuedItemWithUrl(
+          owner.id,
+          requiredLiveEnv('MAGPIE_IG_CAROUSEL_URL'),
+        );
+        const worker = createTestWorker(createInstagramRunCapture());
+
+        try {
+          await worker.drain();
+        } finally {
+          stopTestWorker(worker);
+        }
+
+        const row = await readItem(itemId);
+        expect(row.status).toBe('failed');
+        expect((row.status_reason ?? '').trim().length).toBeGreaterThan(0);
+        expect(row.capture_state?.failureReason).toBe('unsupported_media_type');
+        const used = row.capture_state?.embedRequestsUsed ?? 0;
+        expect(used).toBeGreaterThanOrEqual(2);
+        expect(used).toBeLessThanOrEqual(3);
+      },
+    );
+
+    it(
+      'fails a syntactically valid but unavailable post with readable copy',
+      { timeout: LIVE_TEST_TIMEOUT_MS },
+      async () => {
+        const itemId = await seedQueuedItemWithUrl(
+          owner.id,
+          requiredLiveEnv('MAGPIE_IG_FAILURE_URL'),
+        );
+        const worker = createTestWorker(createInstagramRunCapture());
+
+        try {
+          await worker.drain();
+        } finally {
+          stopTestWorker(worker);
+        }
+
+        const row = await readItem(itemId);
+        expect(row.status).toBe('failed');
+        expect((row.status_reason ?? '').trim().length).toBeGreaterThan(0);
+        expect([
+          'embed_unavailable',
+          'embed_timeout',
+          'embed_request_failed',
+          'embed_blocked',
+          'embed_budget_exhausted',
+          'embed_interrupted',
+          'caption_missing',
+          'embed_media_type_unsupported',
+          'unsupported_media_type',
+        ]).toContain(row.capture_state?.failureReason);
+        const used = row.capture_state?.embedRequestsUsed ?? 0;
+        expect(used).toBeGreaterThanOrEqual(1);
+        expect(used).toBeLessThanOrEqual(3);
+      },
+    );
   });
 
   describe('terminal persistence', () => {

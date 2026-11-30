@@ -123,8 +123,17 @@ class SupabaseCaptureStore implements CaptureStore {
   }
 
   async checkpoint(item: SavedItem, progress: CaptureCheckpoint): Promise<SavedItem | null> {
+    const captureState: Record<string, unknown> = {
+      completedSteps: progress.completedSteps,
+      failureReason: null,
+    };
+    const used = progress.embedRequestsUsed ?? item.captureState?.embedRequestsUsed;
+    if (used !== undefined) captureState.embedRequestsUsed = used;
+    const unresolved = progress.embedAttemptUnresolved ?? item.captureState?.embedAttemptUnresolved;
+    if (unresolved !== undefined) captureState.embedAttemptUnresolved = unresolved;
+
     const update: Record<string, unknown> = {
-      capture_state: { completedSteps: progress.completedSteps, failureReason: null },
+      capture_state: captureState,
       transcript_status: progress.transcriptStatus,
     };
     if (progress.title !== undefined) update.title = progress.title;

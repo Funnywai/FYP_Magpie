@@ -30,6 +30,16 @@ export type CaptureStep = (typeof CAPTURE_STEPS)[number];
 export interface CaptureState {
   completedSteps: CaptureStep[];
   failureReason: string | null;
+  /**
+   * Durably reserved Instagram embed request slots for the whole capture job,
+   * 0..3. Absent means zero; the counter never resets or decreases.
+   */
+  embedRequestsUsed?: number;
+  /**
+   * A slot was reserved but its observed result is not yet safely recorded.
+   * Absent means false. A true value must fail closed on restart.
+   */
+  embedAttemptUnresolved?: boolean;
 }
 
 /** SPEC §3.3 */

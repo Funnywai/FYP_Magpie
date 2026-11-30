@@ -92,6 +92,10 @@ export const captureStepSchema = z.enum(CAPTURE_STEPS);
 export const captureStateSchema = z.object({
   completedSteps: z.array(captureStepSchema),
   failureReason: z.string().nullable(),
+  // No coercion and no default: absence means zero to the runner, and legacy
+  // states without the field must keep parsing unchanged.
+  embedRequestsUsed: z.number().int().min(0).max(3).optional(),
+  embedAttemptUnresolved: z.boolean().optional(),
 });
 
 /** Supabase returns ISO 8601 timestamps with a `+00:00` offset and microseconds. */

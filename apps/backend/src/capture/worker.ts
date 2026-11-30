@@ -33,6 +33,8 @@ export interface CaptureCheckpoint {
   transcriptStatus: TranscriptStatus;
   title?: string | null;
   caption?: string | null;
+  embedRequestsUsed?: number;
+  embedAttemptUnresolved?: boolean;
 }
 
 export type CaptureCompletionMode =
@@ -120,7 +122,7 @@ const DONE_REQUIREMENTS: Record<
 
 function validateCheckpoint(
   progress: CaptureCheckpoint,
-  existing: readonly CaptureStep[],
+  existing: CaptureState | null,
 ): CaptureCheckpoint {
   if (!Array.isArray(progress.completedSteps)) {
     throw new CheckpointValidationError('completedSteps must be an array');
@@ -144,10 +146,39 @@ function validateCheckpoint(
     previousIndex = index;
   }
 
-  for (const step of existing) {
+  for (const step of existing?.completedSteps ?? []) {
     if (!steps.includes(step)) {
       throw new CheckpointValidationError('completed steps must be monotonic');
     }
+  }
+
+  const previousUsed = existing?.embedRequestsUsed ?? 0;
+  const previousUnresolved = existing?.embedAttemptUnresolved === true;
+  const used = progress.embedRequestsUsed;
+  if (used !== undefined) {
+    if (!Number.isInteger(used) || used < 0 || used > 3) {
+      throw new CheckpointValidationError('embed request budget must be an integer in 0..3');
+    }
+    if (used === previousUsed + 1) {
+      if (previousUnresolved) {
+        throw new CheckpointValidationError(
+          'cannot reserve while the previous attempt is unresolved',
+        );
+      }
+      if (progress.embedAttemptUnresolved !== true) {
+        throw new CheckpointValidationError(
+          'reserving an embed slot requires the unresolved marker',
+        );
+      }
+    } else if (used === previousUsed) {
+      if (progress.embedAttemptUnresolved === true) {
+        throw new CheckpointValidationError('the unresolved marker requires a new reservation');
+      }
+    } else {
+      throw new CheckpointValidationError('embed request budget must increase by exactly one');
+    }
+  } else if (progress.embedAttemptUnresolved === true) {
+    throw new CheckpointValidationError('the unresolved marker requires a new reservation');
   }
 
   const normalized: CaptureCheckpoint = {
@@ -156,7 +187,23 @@ function validateCheckpoint(
   };
   if (progress.title !== undefined) normalized.title = progress.title;
   if (progress.caption !== undefined) normalized.caption = progress.caption;
+  if (used !== undefined) normalized.embedRequestsUsed = used;
+  if (progress.embedAttemptUnresolved !== undefined) {
+    normalized.embedAttemptUnresolved = progress.embedAttemptUnresolved;
+  }
   return normalized;
+}
+
+/** Terminal states stay caption/transcript/OCR-shaped; only the budget carries over. */
+function terminalCaptureState(
+  item: SavedItem | null,
+  completedSteps: readonly CaptureStep[],
+  failureReason: string | null,
+): CaptureState {
+  const state: CaptureState = { completedSteps: [...completedSteps], failureReason };
+  const used = item?.captureState?.embedRequestsUsed;
+  if (used !== undefined) state.embedRequestsUsed = used;
+  return state;
 }
 
 function isValidDone(item: SavedItem, mode: CaptureCompletionMode): boolean {
@@ -172,10 +219,11 @@ function safeFailed(item: SavedItem | null): TerminalWrite {
     status: 'failed',
     statusReason: SAFE_FAILED_REASON,
     transcriptStatus: item?.transcriptStatus ?? 'pending',
-    captureState: {
-      completedSteps: [...(item?.captureState?.completedSteps ?? [])],
-      failureReason: CAPTURE_FAILED,
-    },
+    captureState: terminalCaptureState(
+      item,
+      item?.captureState?.completedSteps ?? [],
+      CAPTURE_FAILED,
+    ),
   };
 }
 
@@ -187,10 +235,7 @@ function buildTerminal(item: SavedItem, outcome: CaptureOutcome): TerminalWrite 
         status: 'done',
         statusReason: null,
         transcriptStatus: item.transcriptStatus,
-        captureState: {
-          completedSteps: [...(item.captureState?.completedSteps ?? [])],
-          failureReason: null,
-        },
+        captureState: terminalCaptureState(item, item.captureState?.completedSteps ?? [], null),
       };
     }
     case 'needs_media':
@@ -203,10 +248,7 @@ function buildTerminal(item: SavedItem, outcome: CaptureOutcome): TerminalWrite 
         status: outcome.kind,
         statusReason: userMessage,
         transcriptStatus: item.transcriptStatus,
-        captureState: {
-          completedSteps: [...(item.captureState?.completedSteps ?? [])],
-          failureReason: machine,
-        },
+        captureState: terminalCaptureState(item, item.captureState?.completedSteps ?? [], machine),
       };
     }
     default:
@@ -367,7 +409,7 @@ class SupabaseCaptureWorker implements CaptureWorker {
       let storageFailure = false;
 
       const checkpoint = async (progress: CaptureCheckpoint): Promise<void> => {
-        const validated = validateCheckpoint(progress, current.captureState?.completedSteps ?? []);
+        const validated = validateCheckpoint(progress, current.captureState);
         let updated: SavedItem | null;
         try {
           updated = await this.store.checkpoint(current, validated);

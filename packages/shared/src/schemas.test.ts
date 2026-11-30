@@ -316,6 +316,45 @@ describe('captureStateSchema', () => {
   it('rejects a missing failureReason', () => {
     expect(captureStateSchema.safeParse({ completedSteps: [] }).success).toBe(false);
   });
+
+  it('keeps legacy states without embed budget fields free of new keys', () => {
+    const parsed = captureStateSchema.parse({ completedSteps: [], failureReason: null });
+
+    expect(Object.hasOwn(parsed, 'embedRequestsUsed')).toBe(false);
+    expect(Object.hasOwn(parsed, 'embedAttemptUnresolved')).toBe(false);
+  });
+
+  it.each([0, 1, 2, 3])('accepts a durable slot count of %i', (embedRequestsUsed) => {
+    const parsed = captureStateSchema.parse({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed,
+      embedAttemptUnresolved: true,
+    });
+
+    expect(parsed.embedRequestsUsed).toBe(embedRequestsUsed);
+    expect(parsed.embedAttemptUnresolved).toBe(true);
+  });
+
+  it.each([-1, 4, 1.5, '2', null])('rejects an invalid durable slot count %o', (value) => {
+    expect(
+      captureStateSchema.safeParse({
+        completedSteps: [],
+        failureReason: null,
+        embedRequestsUsed: value,
+      }).success,
+    ).toBe(false);
+  });
+
+  it('rejects a non-boolean unresolved marker', () => {
+    expect(
+      captureStateSchema.safeParse({
+        completedSteps: [],
+        failureReason: null,
+        embedAttemptUnresolved: 'true',
+      }).success,
+    ).toBe(false);
+  });
 });
 
 describe('itemDetailResponseSchema', () => {

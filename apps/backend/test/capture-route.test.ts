@@ -6,7 +6,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createRequireAuth } from '../src/auth/require-auth.js';
 import { InvalidTokenError } from '../src/auth/verify.js';
-import { hasSupportedInstagramPath, resolveSourcePlatform } from '../src/capture/source.js';
+import {
+  hasSupportedInstagramPath,
+  normalizeInstagramUrl,
+  resolveSourcePlatform,
+} from '../src/capture/source.js';
 import { insertCaptureForUser, type NewCapture } from '../src/db/items.js';
 import {
   createCaptureRoutes,
@@ -199,9 +203,65 @@ describe('hasSupportedInstagramPath', () => {
     'https://www.instagram.com/reel/abc123//',
     'https://www.instagram.com/explore/abc123',
     'https://www.instagram.com/stories/abc123',
+    'https://evil.com/reel/abc123',
     'not a url',
   ])('rejects unsupported path shape %s', (url) => {
     expect(hasSupportedInstagramPath(url)).toBe(false);
+  });
+});
+
+describe('normalizeInstagramUrl', () => {
+  it.each([
+    ['https://www.instagram.com/reel/AbC-123_x', 'https://www.instagram.com/reel/AbC-123_x/'],
+    ['https://www.instagram.com/reel/AbC-123_x/', 'https://www.instagram.com/reel/AbC-123_x/'],
+    ['https://www.instagram.com/reels/AbC-123_x', 'https://www.instagram.com/reel/AbC-123_x/'],
+    ['https://www.instagram.com/reels/AbC-123_x/', 'https://www.instagram.com/reel/AbC-123_x/'],
+    ['https://www.instagram.com/p/AbC-123_x', 'https://www.instagram.com/p/AbC-123_x/'],
+    ['https://www.instagram.com/p/AbC-123_x/', 'https://www.instagram.com/p/AbC-123_x/'],
+    ['http://m.instagram.com/p/AbC-123_x/', 'https://www.instagram.com/p/AbC-123_x/'],
+    ['https://www.instagram.com./reel/AbC-123_x', 'https://www.instagram.com/reel/AbC-123_x/'],
+    [
+      'https://WWW.INSTAGRAM.COM/reel/AbC-123_x/?igsh=tracking#comments',
+      'https://www.instagram.com/reel/AbC-123_x/',
+    ],
+    ['https://www.instagram.com:443/reel/AbC-123_x', 'https://www.instagram.com/reel/AbC-123_x/'],
+    ['http://www.instagram.com:80/reel/AbC-123_x', 'https://www.instagram.com/reel/AbC-123_x/'],
+  ])('builds the canonical embed and post URLs for %s', (url, postUrl) => {
+    expect(normalizeInstagramUrl(url)).toEqual({
+      shortcode: 'AbC-123_x',
+      embedUrl: 'https://www.instagram.com/reel/AbC-123_x/embed/captioned/',
+      postUrl,
+    });
+  });
+
+  it('keeps the shortcode case and characters exactly as shared', () => {
+    expect(normalizeInstagramUrl('https://www.instagram.com/p/XyZ_09-')?.shortcode).toBe('XyZ_09-');
+  });
+
+  it.each([
+    'ftp://www.instagram.com/reel/abc123',
+    'javascript:alert(1)',
+    '//www.instagram.com/reel/abc123',
+    'https://user@www.instagram.com/reel/abc123',
+    'https://user:secret@www.instagram.com/reel/abc123',
+    'https://www.instagram.com:8443/reel/abc123',
+    'https://www.instagram.com:80/reel/abc123',
+    'https://evil.com/reel/abc123',
+    'https://notinstagram.com/reel/abc123',
+    'https://instagram.com.evil.com/reel/abc123',
+    'https://www.instagram.com/',
+    'https://www.instagram.com/reel',
+    'https://www.instagram.com/reel/',
+    'https://www.instagram.com/reels/',
+    'https://www.instagram.com/p/',
+    'https://www.instagram.com/reel/abc123/extra',
+    'https://www.instagram.com/reel/abc123//',
+    'https://www.instagram.com/reel/abc%2F123',
+    'https://www.instagram.com/reel/abc%2D123',
+    'https://www.instagram.com/explore/abc123',
+    'not a url',
+  ])('rejects %s', (url) => {
+    expect(normalizeInstagramUrl(url)).toBeNull();
   });
 });
 
@@ -376,6 +436,17 @@ describe('POST /api/capture success', () => {
     const body: unknown = await res.json();
     expect(body).toEqual({ itemId: recorder.input?.id, status: 'queued' });
     expect(recorder.input?.id).toMatch(UUID_RE);
+  });
+
+  it('queues a valid Instagram link with no shortcode so the worker can reject it later', async () => {
+    const { app, recorder } = setup();
+    const res = await postCapture(app, {
+      body: JSON.stringify({ url: 'https://www.instagram.com/explore/x' }),
+    });
+
+    expect(res.status).toBe(202);
+    expect(recorder.input?.sourcePlatform).toBe('instagram');
+    expect(recorder.input?.sourceUrl).toBe('https://www.instagram.com/explore/x');
   });
 
   it('reserves the generated id synchronously before awaiting the insert', async () => {
