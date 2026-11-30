@@ -7,6 +7,21 @@ export type HomeListInput = {
   readonly visibleCount: number;
 };
 
+export type HomeSkeletonsInput = {
+  readonly demoLoading: boolean;
+  readonly itemsLoading: boolean;
+  readonly refreshing: boolean;
+  readonly hasLoaded: boolean;
+};
+
+/**
+ * Skeletons belong to a first load or an explicit demo preview. A capture-triggered
+ * or pull-to-refresh reload with known rows keeps those rows on screen.
+ */
+export function homeShowsSkeletons({ demoLoading, itemsLoading, refreshing, hasLoaded }: HomeSkeletonsInput): boolean {
+  return demoLoading || (!hasLoaded && (itemsLoading || refreshing));
+}
+
 export type ItemCountInput = {
   readonly mode: HomeListMode;
   readonly hasResult: boolean;

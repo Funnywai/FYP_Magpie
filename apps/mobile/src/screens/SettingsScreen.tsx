@@ -41,7 +41,7 @@ export function SettingsScreen() {
   const { demo, setDemo } = useItems();
   const { signOut, session } = useAuth();
   const [signOutError, setSignOutError] = useState(false);
-  // Review aid, not a product feature: forces every screen into a given state.
+  // Review aid, not a product feature: forces the demo screens into a given state.
   const demoStates = [
     { value: 'ready', label: s.demoReady },
     { value: 'loading', label: s.demoLoading },

@@ -1,12 +1,12 @@
-import type { ItemStatus } from '@magpie/shared';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { useAuth } from '../auth/AuthProvider';
 import { listItems } from '../lib/api';
 import type { Item } from '../mocks/items';
 import { toUiItem } from './item-mapper';
+import { createLatestRequestGate } from './latest-request';
 
-/** Which UI state every screen should currently show (reviewable from Settings). */
+/** Which UI state the demo screens should currently show (reviewable from Settings). */
 export type DemoState = 'ready' | 'loading' | 'empty' | 'error';
 
 type ItemsApi = {
@@ -17,12 +17,10 @@ type ItemsApi = {
   hasMore: boolean;
   demo: DemoState;
   setDemo: (next: DemoState) => void;
-  reload: () => void;
-  setStatus: (id: string, status: ItemStatus, transcriptStatus?: Item['transcriptStatus']) => void;
+  /** Resolves true only when this request's result became the current list. */
+  reload: () => Promise<boolean>;
   react: (id: string, reaction: 'like' | 'dislike') => void;
   toggleSave: (id: string) => void;
-  correct: (id: string, fieldId: string, value: string) => void;
-  add: (item: Item) => void;
 };
 
 const ItemsContext = createContext<ItemsApi | null>(null);
@@ -35,11 +33,16 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
   const [hasLoaded, setHasLoaded] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [demo, setDemo] = useState<DemoState>('ready');
-  const requestId = useRef(0);
+  const requestGate = useRef(createLatestRequestGate()).current;
+  const controllerRef = useRef<AbortController | null>(null);
 
-  const reload = useCallback(async () => {
-    const id = requestId.current + 1;
-    requestId.current = id;
+  // The single list writer: every load is owned here, and a newer request or an
+  // unmount cancels the previous one so a late response can never win.
+  const reload = useCallback(async (): Promise<boolean> => {
+    const id = requestGate.begin();
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
 
     if (status !== 'signedIn') {
       setItems([]);
@@ -47,30 +50,36 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
       setLoading(false);
       setHasLoaded(false);
       setHasMore(false);
-      return;
+      return false;
     }
 
     setLoading(true);
     setError(false);
     try {
-      const response = await listItems();
-      if (requestId.current !== id) return;
+      const response = await listItems(controller.signal);
+      if (!requestGate.isCurrent(id) || controller.signal.aborted) return false;
       setItems(response.items.map(toUiItem));
       setHasLoaded(true);
       setHasMore(response.hasMore);
+      return true;
     } catch {
-      if (requestId.current !== id) return;
+      if (!requestGate.isCurrent(id) || controller.signal.aborted) return false;
       // Keep the last successful rows and paging flag: the banner explains they are stale.
       setError(true);
+      return false;
     } finally {
-      if (requestId.current === id) setLoading(false);
+      if (requestGate.isCurrent(id) && !controller.signal.aborted) setLoading(false);
     }
-  }, [status]);
+  }, [requestGate, status]);
 
   // Fetch on sign-in and clear on sign-out; `status` is the only trigger.
   useEffect(() => {
     void reload();
-  }, [reload]);
+    return () => {
+      requestGate.invalidate();
+      controllerRef.current?.abort();
+    };
+  }, [reload, requestGate]);
 
   // Single immutable update helper keeps every action a one-liner.
   const patch = useCallback((id: string, fn: (item: Item) => Item) => {
@@ -87,23 +96,10 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
       hasMore,
       demo,
       setDemo,
-      reload: () => void reload(),
-      setStatus: (id, status, transcriptStatus) =>
-        patch(id, (it) => ({
-          ...it,
-          status,
-          ...(transcriptStatus ? { transcriptStatus } : {}),
-        })),
+      reload,
       // Pressing the active reaction again clears it.
       react: (id, reaction) => patch(id, (it) => ({ ...it, reaction: it.reaction === reaction ? undefined : reaction })),
       toggleSave: (id) => patch(id, (it) => ({ ...it, saved: !it.saved })),
-      // A user edit is ground truth: confidence jumps to 100 and the row is flagged "已修正".
-      correct: (id, fieldId, value) =>
-        patch(id, (it) => ({
-          ...it,
-          fields: it.fields.map((f) => (f.id === fieldId ? { ...f, value, confidence: 100, corrected: true } : f)),
-        })),
-      add: (item) => setItems((all) => [item, ...all]),
     }),
     [items, loading, error, hasLoaded, hasMore, demo, reload, patch],
   );

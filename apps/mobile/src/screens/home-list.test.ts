@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { homeListMode, showsItemCount, showsMoreNotice } from './home-list';
+import { homeListMode, homeShowsSkeletons, showsItemCount, showsMoreNotice } from './home-list';
 
 describe('homeListMode', () => {
   it('keeps loading while a request is in flight', () => {
@@ -25,6 +25,39 @@ describe('homeListMode', () => {
 
   it('shows items when rows are visible', () => {
     expect(homeListMode({ loading: false, error: false, hasLoaded: true, visibleCount: 2 })).toBe('items');
+  });
+});
+
+describe('homeShowsSkeletons', () => {
+  const idle = { demoLoading: false, itemsLoading: false, refreshing: false, hasLoaded: false };
+
+  it('shows skeletons on the first load', () => {
+    expect(homeShowsSkeletons({ ...idle, itemsLoading: true })).toBe(true);
+  });
+
+  it('shows skeletons for the demo loading preview', () => {
+    expect(homeShowsSkeletons({ ...idle, demoLoading: true, hasLoaded: true })).toBe(true);
+  });
+
+  it('keeps known rows during a capture-triggered background reload', () => {
+    expect(homeShowsSkeletons({ ...idle, itemsLoading: true, hasLoaded: true })).toBe(false);
+  });
+
+  it('keeps known rows during a pull-to-refresh after success', () => {
+    expect(homeShowsSkeletons({ ...idle, refreshing: true, hasLoaded: true })).toBe(false);
+  });
+
+  it('does not show skeletons before the first result while idle', () => {
+    expect(homeShowsSkeletons(idle)).toBe(false);
+  });
+});
+
+describe('capture-triggered refresh failure', () => {
+  it('preserves the known page and paging notice when a background refresh fails after a successful page', () => {
+    const mode = homeListMode({ loading: false, error: true, hasLoaded: true, visibleCount: 2 });
+
+    expect(mode).toBe('items');
+    expect(showsMoreNotice({ hasMore: true, hasResult: true, filteredZero: false, demoPreview: false })).toBe(true);
   });
 });
 

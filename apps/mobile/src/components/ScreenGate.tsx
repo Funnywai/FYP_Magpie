@@ -10,7 +10,7 @@ import { SkeletonCard } from './Skeleton';
 type Props = { emptyTitle: string; emptyHint: string; children: ReactNode };
 
 /** Shows the loading / empty / error variants chosen in Settings; otherwise renders the screen. */
-// Keeps loading/empty/error handling identical across Map, Itinerary and Detail.
+// Keeps loading/empty/error handling identical across Map and Itinerary.
 export function ScreenGate({ emptyTitle, emptyHint, children }: Props) {
   const { demo, setDemo } = useItems();
   const { s } = useLang();

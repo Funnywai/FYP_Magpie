@@ -1,7 +1,7 @@
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
-import { AuthProvider } from './auth/AuthProvider';
+import { AuthProvider, useAuth } from './auth/AuthProvider';
 import { LangProvider } from './i18n/LangProvider';
 import { RootNavigator } from './navigation/RootNavigator';
 import { ItemsProvider } from './state/ItemsProvider';
@@ -18,6 +18,17 @@ function Shell() {
   );
 }
 
+// Keying the provider by user id remounts the list and routes when the
+// account changes, while an ordinary token refresh keeps the same subtree.
+function AccountBoundary() {
+  const { session } = useAuth();
+  return (
+    <ItemsProvider key={session?.user.id ?? 'signed-out'}>
+      <Shell />
+    </ItemsProvider>
+  );
+}
+
 // Provider order: safe area -> theme (fonts) -> language -> data -> navigation.
 export function App() {
   return (
@@ -25,9 +36,7 @@ export function App() {
       <ThemeProvider>
       <LangProvider>
         <AuthProvider>
-          <ItemsProvider>
-            <Shell />
-          </ItemsProvider>
+          <AccountBoundary />
         </AuthProvider>
       </LangProvider>
       </ThemeProvider>

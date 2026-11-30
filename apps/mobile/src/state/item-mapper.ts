@@ -10,7 +10,7 @@ type Failure = NonNullable<Item['failure']>;
  * reason and always offer a localized next step. The stored reason is already
  * user-facing, so it is shown verbatim in both languages rather than guessed at.
  */
-function failureFor(saved: SavedItem): Failure | undefined {
+export function failureFor(saved: SavedItem): Failure | undefined {
   if (saved.status !== 'failed' && saved.status !== 'needs_media') return undefined;
 
   const fallback: Failure =

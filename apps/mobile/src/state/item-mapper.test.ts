@@ -98,4 +98,11 @@ describe('toUiItem', () => {
 
     expect(mapped.failure).toBeUndefined();
   });
+
+  it('keeps the failed next step neutral across supported platforms', () => {
+    const mapped = toUiItem({ ...saved, status: 'failed', statusReason: null });
+
+    expect(mapped.failure?.next.en).not.toMatch(/instagram/i);
+    expect(mapped.failure?.next.zh).not.toMatch(/instagram/i);
+  });
 });
