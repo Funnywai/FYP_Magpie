@@ -250,13 +250,9 @@ function buildSegments(
   explicitChannelLanguage: Language | null,
 ): { ok: true; segments: TranscriptSegmentOutput[] } | { ok: false } {
   const mapped: MappedWord[] = [];
-  let previousStart = Number.NEGATIVE_INFINITY;
   let previousLanguage: Language | undefined;
 
   for (const word of words) {
-    if (word.start < previousStart) return { ok: false };
-    previousStart = word.start;
-
     const text = wordText(word);
     const language = resolveWordLanguage(
       word,

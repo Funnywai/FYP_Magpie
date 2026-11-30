@@ -221,6 +221,24 @@ describe('createDeepgramTranscriber', () => {
     expect(result).toMatchObject({ ok: false, reason: 'asr_failed', detail: 'malformed' });
   });
 
+  it('accepts out-of-order provider word starts while preserving transcript order', async () => {
+    const words: WordFixture[] = [
+      { word: 'one', start: 0, end: 0.5, language: 'en' },
+      { word: 'two', start: 0.4, end: 0.9, language: 'en' },
+      { word: 'three', start: 0.2, end: 0.9, language: 'en' },
+    ];
+    const { fetchImpl } = recordingFetch(async () =>
+      jsonResponse(deepgramBody('one two three', words)),
+    );
+
+    const result = await createDeepgramTranscriber(config(fetchImpl))(new Uint8Array([1]));
+
+    expect(result).toEqual({
+      ok: true,
+      segments: [{ language: 'en', start: 0, end: 0.9, text: 'one two three' }],
+    });
+  });
+
   it('groups by language change and gap, prefers punctuated words, and joins Han without spaces', async () => {
     const words: WordFixture[] = [
       { word: 'hello', punctuated_word: 'Hello,', start: 0, end: 0.4, language: 'en-US' },
