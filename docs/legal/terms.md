@@ -76,11 +76,11 @@ These terms are a working draft. They describe how Magpie is intended to operate
 
 6.2 Magpie does not keep the original video, the extracted audio, or the raw page HTML.
 
-6.3 A small thumbnail and downscaled OCR frames are kept only once private media storage is enabled (Step 4). Until then, no media is persisted. Once enabled, they are stored in a private bucket readable only by the owner and are deleted with the item.
+6.3 A small thumbnail and downscaled OCR frames are stored in a private bucket readable only by the owner and are deleted with the item.
 
-6.4 You can delete an item at any time. Deletion removes the item's derived data — the transcript, the extracted fields, and the embeddings — and, once media storage is enabled, its stored thumbnail and frames.
+6.4 You can delete an item at any time. Deletion removes the item's derived data — the transcript, the extracted fields, the embeddings, the thumbnail, and the OCR frames.
 
-6.5 Magpie does not play another party's video inside the app. It shows a thumbnail when available and links out to the source.
+6.5 Magpie does not play another party's video inside the app. It links out to the source.
 
 ---
 
