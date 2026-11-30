@@ -308,9 +308,59 @@ describe('Instagram transient media pipeline', () => {
       failureReason: 'ocr_failed',
       statusReason: expect.stringContaining('on-screen text'),
     });
+    if (outcome.kind === 'needs_media') {
+      expect(outcome.statusReason).toContain('caption and transcript');
+    }
     expect(updates.map((update) => update.stage?.stage)).toEqual(['transcript']);
     expect(events.some((event) => event.startsWith('upload:'))).toBe(false);
     expect(events.at(-1)).toBe(`cleanup:${ATTEMPT}`);
+  });
+
+  it('does not claim a saved transcript when OCR fails after ASR returns no segments', async () => {
+    const { deps, events } = makeDeps({
+      getTranscriber: () => async (wav) => {
+        events.push(`asr:${wav.byteLength}`);
+        return { ok: true, segments: [] };
+      },
+      getOcrClient: () => async () => {
+        events.push('ocr');
+        return { ok: false, reason: 'ocr_failed', detail: 'network' };
+      },
+    });
+    const { checkpoint, updates } = makeCheckpoint(events);
+
+    const outcome = await run(deps, checkpoint);
+
+    expect(outcome).toMatchObject({ kind: 'needs_media', failureReason: 'ocr_failed' });
+    if (outcome.kind === 'needs_media') {
+      expect(outcome.statusReason).toContain('on-screen text');
+      expect(outcome.statusReason).not.toContain('transcript');
+    }
+    expect(updates.find((update) => update.stage?.stage === 'transcript')).toMatchObject({
+      stage: { stage: 'transcript', rows: [] },
+    });
+  });
+
+  it('does not claim a saved transcript when a no-audio reel has no usable frames', async () => {
+    const { deps, events } = makeDeps({
+      probe: async () => {
+        events.push('probe');
+        return { kind: 'ok', hasAudio: false, durationSeconds: 1, videoIndex: 0 };
+      },
+      extractFrames: async () => {
+        events.push('extract-frames');
+        return { kind: 'ok', frames: [] };
+      },
+    });
+    const { checkpoint } = makeCheckpoint(events);
+
+    const outcome = await run(deps, checkpoint);
+
+    expect(outcome).toMatchObject({ kind: 'needs_media', failureReason: 'media_no_frames' });
+    if (outcome.kind === 'needs_media') {
+      expect(outcome.statusReason).toContain('usable frames');
+      expect(outcome.statusReason).not.toContain('transcript');
+    }
   });
 
   it('does not extract frames or providers when ASR fails', async () => {

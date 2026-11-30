@@ -78,11 +78,28 @@ export const INSTAGRAM_MEDIA_STATUS_REASONS: Record<InstagramMediaFailureReason,
     'Magpie saved the caption but the reel media is no longer available. Share the public link again to retry.',
 };
 
-export function instagramMediaFailure(reason: InstagramMediaFailureReason): CaptureOutcome {
+/** Copy that claims a saved transcript only when transcript rows exist. */
+const CAPTION_ONLY_STATUS_REASONS: Partial<Record<InstagramMediaFailureReason, string>> = {
+  media_no_frames:
+    'Magpie saved the caption but could not extract usable frames. Share the public link again to retry.',
+  ocr_failed:
+    'Magpie saved the caption but could not read on-screen text. Share the public link again to retry.',
+};
+
+export interface InstagramMediaFailureContext {
+  hasTranscript?: boolean;
+}
+
+export function instagramMediaFailure(
+  reason: InstagramMediaFailureReason,
+  context: InstagramMediaFailureContext = {},
+): CaptureOutcome {
+  const captionOnly =
+    context.hasTranscript === false ? CAPTION_ONLY_STATUS_REASONS[reason] : undefined;
   return {
     kind: 'needs_media',
     failureReason: reason,
-    statusReason: INSTAGRAM_MEDIA_STATUS_REASONS[reason],
+    statusReason: captionOnly ?? INSTAGRAM_MEDIA_STATUS_REASONS[reason],
   };
 }
 
@@ -202,6 +219,7 @@ export function createInstagramMediaRunner(deps: InstagramMediaDeps = {}): Insta
 
         let current = item;
         const hasAudio = probed.hasAudio;
+        let transcriptRowCount = 0;
 
         if (hasAudio) {
           const audio = await extractAudioTrack({ directory: downloaded.directory });
@@ -222,6 +240,7 @@ export function createInstagramMediaRunner(deps: InstagramMediaDeps = {}): Insta
             text: segment.text,
             language: segment.language,
           }));
+          transcriptRowCount = rows.length;
 
           current = await checkpoint({
             completedSteps: ['caption', 'transcript'],
@@ -235,22 +254,26 @@ export function createInstagramMediaRunner(deps: InstagramMediaDeps = {}): Insta
           });
         }
 
+        const hasTranscript = transcriptRowCount > 0;
+
         const framesResult = await extractSelectedFrames({
           directory: downloaded.directory,
           videoIndex: probed.videoIndex,
         });
         if (framesResult.kind === 'failed') {
-          return instagramMediaFailure(mapToolsFailure(framesResult.reason));
+          return instagramMediaFailure(mapToolsFailure(framesResult.reason), { hasTranscript });
         }
 
         const frames = [...framesResult.frames].sort((left, right) => left.index - right.index);
-        if (frames.length === 0) return instagramMediaFailure('media_no_frames');
+        if (frames.length === 0) {
+          return instagramMediaFailure('media_no_frames', { hasTranscript });
+        }
         for (let index = 0; index < frames.length; index += 1) {
           if (frames[index]?.index !== index) return instagramMediaFailure('media_invalid');
         }
 
         const ocrClient = getOcrClient();
-        if (ocrClient === null) return instagramMediaFailure('ocr_failed');
+        if (ocrClient === null) return instagramMediaFailure('ocr_failed', { hasTranscript });
 
         const frameInputs = await Promise.all(
           frames.map(async (frame) => ({
@@ -259,13 +282,15 @@ export function createInstagramMediaRunner(deps: InstagramMediaDeps = {}): Insta
           })),
         );
         const recognised = await ocrClient({ sessionId: item.id, frames: frameInputs });
-        if (!recognised.ok) return instagramMediaFailure('ocr_failed');
+        if (!recognised.ok) return instagramMediaFailure('ocr_failed', { hasTranscript });
 
         const textByIndex = new Map(
           recognised.frames.map((frame) => [frame.frameIndex, frame.text] as const),
         );
         for (const frame of frames) {
-          if (!textByIndex.has(frame.index)) return instagramMediaFailure('ocr_failed');
+          if (!textByIndex.has(frame.index)) {
+            return instagramMediaFailure('ocr_failed', { hasTranscript });
+          }
         }
 
         const storage = getStorage();
@@ -283,7 +308,9 @@ export function createInstagramMediaRunner(deps: InstagramMediaDeps = {}): Insta
         }));
         const thumbnailKey = captureMediaKey(item.userId, item.id, 'thumbnail.jpg');
         const thumbnailJpeg = frameUploads[0]?.jpeg;
-        if (thumbnailJpeg === undefined) return instagramMediaFailure('media_no_frames');
+        if (thumbnailJpeg === undefined) {
+          return instagramMediaFailure('media_no_frames', { hasTranscript });
+        }
 
         const keys = [...frameUploads.map((frame) => frame.key), thumbnailKey];
         const rows: CaptureOcrRow[] = [
