@@ -13,6 +13,12 @@ import { z } from 'zod';
 
 import { CAPTURE_STEPS } from './domain.js';
 
+/**
+ * Postgres returns canonical hyphenated UUIDs but does not enforce RFC version
+ * or variant bits, so ids and route parameters use the permissive GUID shape.
+ */
+export const uuidSchema = z.guid();
+
 export const sourcePlatformSchema = z.enum(['instagram', 'youtube', 'threads', 'other']);
 export const contentTypeSchema = z.enum(['recipe', 'place', 'media', 'generic']);
 export const itemStatusSchema = z.enum(['queued', 'processing', 'done', 'needs_media', 'failed']);
@@ -49,9 +55,29 @@ export const extractionResultSchema = z.object({
 export type ExtractionResult = z.infer<typeof extractionResultSchema>;
 export type ExtractedFieldOutput = z.infer<typeof extractedFieldSchema>;
 
-/** Minimal capture-request validation for the API boundary. */
+/**
+ * Minimal capture-request validation for the API boundary. Only absolute
+ * HTTP(S) URLs without embedded credentials are accepted; the parsed value is
+ * the trimmed original URL, not a normalized rewrite.
+ */
 export const captureRequestSchema = z.object({
-  url: z.string().url(),
+  url: z
+    .string()
+    .trim()
+    .refine((value) => {
+      let parsed: URL;
+      try {
+        parsed = new URL(value);
+      } catch {
+        return false;
+      }
+      return (
+        (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+        parsed.hostname.length > 0 &&
+        parsed.username === '' &&
+        parsed.password === ''
+      );
+    }, 'Must be an absolute http:// or https:// URL without embedded credentials'),
 });
 
 export type CaptureRequestInput = z.infer<typeof captureRequestSchema>;
@@ -73,8 +99,8 @@ const isoTimestampSchema = z.iso.datetime({ offset: true });
 
 /** SPEC §3.3 */
 export const savedItemSchema = z.object({
-  id: z.uuid(),
-  userId: z.uuid(),
+  id: uuidSchema,
+  userId: uuidSchema,
   sourceUrl: z.url(),
   sourcePlatform: sourcePlatformSchema,
   contentType: contentTypeSchema,
@@ -95,8 +121,8 @@ export const savedItemSchema = z.object({
  * shape; storage adds identity, verification, and timestamps.
  */
 export const savedExtractedFieldSchema = extractedFieldSchema.extend({
-  id: z.uuid(),
-  itemId: z.uuid(),
+  id: uuidSchema,
+  itemId: uuidSchema,
   verified: z.boolean(),
   userCorrected: z.boolean(),
   createdAt: isoTimestampSchema,
@@ -105,8 +131,8 @@ export const savedExtractedFieldSchema = extractedFieldSchema.extend({
 
 /** SPEC §3.5 */
 export const transcriptSegmentSchema = z.object({
-  id: z.uuid(),
-  itemId: z.uuid(),
+  id: uuidSchema,
+  itemId: uuidSchema,
   startSeconds: z.number(),
   endSeconds: z.number(),
   text: z.string(),
@@ -117,7 +143,7 @@ export const transcriptSegmentSchema = z.object({
 
 /** POST /api/capture — always returns `queued`; later states come from polling. */
 export const captureResponseSchema = z.object({
-  itemId: z.uuid(),
+  itemId: uuidSchema,
   status: z.literal('queued'),
 });
 

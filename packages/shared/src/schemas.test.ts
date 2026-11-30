@@ -1,7 +1,7 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { z } from 'zod';
 
-import type { CaptureResponse, ItemDetailResponse } from './api.js';
+import type { CaptureRequest, CaptureResponse, ItemDetailResponse } from './api.js';
 import type {
   CaptureState,
   CaptureStep,
@@ -10,6 +10,7 @@ import type {
   TranscriptSegment,
 } from './domain.js';
 import {
+  captureRequestSchema,
   captureResponseSchema,
   captureStateSchema,
   captureStepSchema,
@@ -18,12 +19,14 @@ import {
   savedExtractedFieldSchema,
   savedItemSchema,
   transcriptSegmentSchema,
+  uuidSchema,
 } from './schemas.js';
 
 const ITEM_ID = '550e8400-e29b-41d4-a716-446655440000';
 const USER_ID = '123e4567-e89b-42d3-a456-426614174000';
 const FIELD_ID = '3fa85f64-5717-4562-b3fc-2c963f66afa6';
 const SEGMENT_ID = '7c9e6679-7425-40de-944b-e07fc1f90ae7';
+const NON_RFC_UUID = '11111111-1111-1111-1111-111111111111';
 
 const savedItemFixture = {
   id: ITEM_ID,
@@ -76,6 +79,31 @@ const detailResponseFixture = {
   fields: [extractedFieldFixture],
   transcript: [transcriptSegmentFixture],
 } satisfies ItemDetailResponse;
+
+describe('uuidSchema', () => {
+  it('accepts the non-RFC UUID shape returned by Postgres', () => {
+    expect(uuidSchema.parse(NON_RFC_UUID)).toBe(NON_RFC_UUID);
+  });
+
+  it('rejects malformed UUIDs', () => {
+    expect(uuidSchema.safeParse('not-a-uuid').success).toBe(false);
+    expect(uuidSchema.safeParse('11111111-1111-1111-1111-11111111111').success).toBe(false);
+  });
+});
+
+describe('savedItemSchema', () => {
+  it('rejects a malformed sourceUrl', () => {
+    expect(savedItemSchema.safeParse({ ...savedItemFixture, sourceUrl: 'not a url' }).success).toBe(
+      false,
+    );
+  });
+
+  it('rejects a malformed id', () => {
+    expect(savedItemSchema.safeParse({ ...savedItemFixture, id: 'not-a-uuid' }).success).toBe(
+      false,
+    );
+  });
+});
 
 describe('extractionResultSchema', () => {
   it('accepts a well-formed extraction result', () => {
@@ -162,6 +190,61 @@ describe('captureResponseSchema', () => {
   it('rejects a missing itemId or status', () => {
     expect(captureResponseSchema.safeParse({ status: 'queued' }).success).toBe(false);
     expect(captureResponseSchema.safeParse({ itemId: ITEM_ID }).success).toBe(false);
+  });
+
+  it('accepts the non-RFC UUID shape returned by Postgres', () => {
+    const response = { itemId: NON_RFC_UUID, status: 'queued' } satisfies CaptureResponse;
+
+    expect(captureResponseSchema.parse(response)).toEqual(response);
+  });
+});
+
+describe('captureRequestSchema', () => {
+  it('accepts absolute http and https URLs', () => {
+    expect(captureRequestSchema.parse({ url: 'https://www.instagram.com/reel/abc123/' })).toEqual({
+      url: 'https://www.instagram.com/reel/abc123/',
+    });
+    expect(captureRequestSchema.parse({ url: 'http://example.com/video' })).toEqual({
+      url: 'http://example.com/video',
+    });
+  });
+
+  it('trims outer whitespace without rewriting the URL', () => {
+    const url = 'https://www.instagram.com/reel/abc123/?igsh=tracking';
+    const request = { url: `  ${url}\n` } satisfies CaptureRequest;
+
+    expect(captureRequestSchema.parse(request)).toEqual({ url });
+  });
+
+  it('rejects malformed URLs', () => {
+    const malformed = [
+      '',
+      '   ',
+      'not a url',
+      'instagram.com/reel/abc123',
+      '//example.com/reel/abc123',
+      'ftp://example.com/video',
+      'javascript:alert(1)',
+      'http://',
+      'https://exa mple.com/video',
+    ];
+
+    for (const url of malformed) {
+      expect(captureRequestSchema.safeParse({ url }).success).toBe(false);
+    }
+  });
+
+  it('rejects URLs with embedded credentials', () => {
+    const credentialUrls = [
+      'https://user@example.com/video',
+      'https://user:secret@example.com/video',
+      'https://:secret@example.com/video',
+      'http://user:secret@example.com/video',
+    ];
+
+    for (const url of credentialUrls) {
+      expect(captureRequestSchema.safeParse({ url }).success).toBe(false);
+    }
   });
 });
 
@@ -420,11 +503,107 @@ describe('itemDetailResponseSchema', () => {
       }).success,
     ).toBe(false);
   });
+
+  it('accepts a caption-only video detail with a skipped transcript', () => {
+    const detail = {
+      item: {
+        ...savedItemFixture,
+        status: 'done',
+        transcriptStatus: 'skipped',
+        captureState: { completedSteps: ['caption'], failureReason: null },
+      },
+      fields: [],
+      transcript: [],
+    } satisfies ItemDetailResponse;
+
+    expect(itemDetailResponseSchema.parse(detail)).toEqual(detail);
+  });
+
+  it('accepts a caption-only image detail with a not_applicable transcript', () => {
+    const detail = {
+      item: {
+        ...savedItemFixture,
+        status: 'done',
+        transcriptStatus: 'not_applicable',
+        captureState: { completedSteps: ['caption'], failureReason: null },
+      },
+      fields: [],
+      transcript: [],
+    } satisfies ItemDetailResponse;
+
+    expect(itemDetailResponseSchema.parse(detail)).toEqual(detail);
+  });
+
+  it('accepts a needs_media detail with partial steps, a reason, and no transcript', () => {
+    const detail = {
+      item: {
+        ...savedItemFixture,
+        status: 'needs_media',
+        transcriptStatus: 'pending',
+        statusReason: 'Share a video file or screen recording to continue.',
+        captureState: {
+          completedSteps: ['caption'],
+          failureReason: 'media_unavailable',
+        },
+      },
+      fields: [],
+      transcript: [],
+    } satisfies ItemDetailResponse;
+
+    expect(itemDetailResponseSchema.parse(detail)).toEqual(detail);
+  });
+
+  it('accepts non-RFC Postgres UUIDs for the item and nested children', () => {
+    const detail = {
+      item: { ...savedItemFixture, id: NON_RFC_UUID, userId: NON_RFC_UUID },
+      fields: [{ ...extractedFieldFixture, id: NON_RFC_UUID, itemId: NON_RFC_UUID }],
+      transcript: [{ ...transcriptSegmentFixture, id: NON_RFC_UUID, itemId: NON_RFC_UUID }],
+    } satisfies ItemDetailResponse;
+
+    expect(itemDetailResponseSchema.parse(detail)).toEqual(detail);
+  });
+
+  it('rejects a timestamp missing an offset', () => {
+    expect(
+      itemDetailResponseSchema.safeParse({
+        ...detailResponseFixture,
+        item: { ...savedItemFixture, createdAt: '2026-11-10T00:00:00.123456' },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('rejects a timestamp with an invalid date', () => {
+    expect(
+      itemDetailResponseSchema.safeParse({
+        ...detailResponseFixture,
+        item: { ...savedItemFixture, updatedAt: '2026-13-40T00:00:00Z' },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('rejects an empty fieldName', () => {
+    expect(
+      itemDetailResponseSchema.safeParse({
+        ...detailResponseFixture,
+        fields: [{ ...extractedFieldFixture, fieldName: '' }],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('rejects an empty evidenceRef', () => {
+    expect(
+      itemDetailResponseSchema.safeParse({
+        ...detailResponseFixture,
+        fields: [{ ...extractedFieldFixture, evidenceRef: '' }],
+      }).success,
+    ).toBe(false);
+  });
 });
 
 describe('schema output types', () => {
   it('is mutually assignable with the shared contract types', () => {
     expectTypeOf<z.output<typeof captureResponseSchema>>().toEqualTypeOf<CaptureResponse>();
+    expectTypeOf<z.output<typeof captureRequestSchema>>().toEqualTypeOf<CaptureRequest>();
     expectTypeOf<z.output<typeof captureStateSchema>>().toEqualTypeOf<CaptureState>();
     expectTypeOf<z.output<typeof itemDetailResponseSchema>>().toEqualTypeOf<ItemDetailResponse>();
     expectTypeOf<z.output<typeof captureStepSchema>>().toEqualTypeOf<CaptureStep>();

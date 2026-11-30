@@ -21,6 +21,12 @@ export const CAPTURE_STEPS = ['caption', 'transcript', 'ocr'] as const;
 
 export type CaptureStep = (typeof CAPTURE_STEPS)[number];
 
+/**
+ * Intermediate capture progress. `failureReason` is always present: writers
+ * set it to null for progress and success, and to a stable nonblank machine
+ * reason for terminal `failed` or `needs_media`. The whole state may be null
+ * on new queued rows and on legacy rows that predate capture tracking.
+ */
 export interface CaptureState {
   completedSteps: CaptureStep[];
   failureReason: string | null;

@@ -2,20 +2,30 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SavedItem } from '@magpie/shared';
 
-const { from, select, order, limit, returns } = vi.hoisted(() => {
-  const returns = vi.fn();
-  const limit = vi.fn(() => ({ returns }));
-  const order = vi.fn(() => ({ limit }));
-  const select = vi.fn(() => ({ order }));
-  const from = vi.fn(() => ({ select }));
-  return { from, select, order, limit, returns };
-});
+const { createUserClientMock } = vi.hoisted(() => ({ createUserClientMock: vi.fn() }));
 
-vi.mock('../src/db/client.js', () => ({ createUserClient: vi.fn(() => ({ from })) }));
+vi.mock('../src/db/client.js', () => ({ createUserClient: createUserClientMock }));
 
-const { listItemsForUser } = await import('../src/db/items.js');
+const { deleteItemForUser, getItemDetailForUser, listItemsForUser } =
+  await import('../src/db/items.js');
 
-interface Row {
+const TOKEN = 'token-1';
+const ITEM_ID = '550e8400-e29b-41d4-a716-446655440000';
+const USER_ID = '123e4567-e89b-42d3-a456-426614174000';
+const TS = '2026-11-22T10:00:00.000+00:00';
+
+const ITEM_COLUMNS =
+  'id,user_id,source_url,source_platform,content_type,title,caption,highlights,labels,status,transcript_status,created_at,updated_at,status_reason,capture_state';
+const FIELD_COLUMNS =
+  'id,item_id,field_name,field_value,confidence,evidence_source,evidence_ref,verified,user_corrected,created_at,updated_at';
+const TRANSCRIPT_COLUMNS =
+  'id,item_id,start_seconds,end_seconds,text,language,created_at,updated_at';
+
+function guid(value: number): string {
+  return `00000000-0000-4000-8000-${String(value).padStart(12, '0')}`;
+}
+
+interface ItemRow {
   id: string;
   user_id: string;
   source_url: string;
@@ -33,12 +43,36 @@ interface Row {
   capture_state: unknown;
 }
 
-function row(index: number): Row {
-  const newestFirstSeconds = 59 - index;
+interface FieldRow {
+  id: string;
+  item_id: string;
+  field_name: string;
+  field_value: string | null;
+  confidence: number;
+  evidence_source: string;
+  evidence_ref: string;
+  verified: boolean;
+  user_corrected: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+interface TranscriptRow {
+  id: string;
+  item_id: string;
+  start_seconds: number;
+  end_seconds: number;
+  text: string;
+  language: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function itemRow(overrides: Partial<ItemRow> = {}): ItemRow {
   return {
-    id: `item-${index}`,
-    user_id: 'user-1',
-    source_url: `https://example.com/${index}`,
+    id: ITEM_ID,
+    user_id: USER_ID,
+    source_url: 'https://example.com/reel/1',
     source_platform: 'instagram',
     content_type: 'media',
     title: null,
@@ -47,70 +81,478 @@ function row(index: number): Row {
     labels: [],
     status: 'done',
     transcript_status: 'processed',
-    created_at: `2026-11-22T10:00:${String(newestFirstSeconds).padStart(2, '0')}.000Z`,
-    updated_at: `2026-11-22T10:00:${String(newestFirstSeconds).padStart(2, '0')}.000Z`,
+    created_at: TS,
+    updated_at: TS,
     status_reason: null,
     capture_state: null,
+    ...overrides,
   };
 }
 
-function servedRows(count: number): Row[] {
-  return Array.from({ length: count }, (_, index) => row(index));
+function listRow(index: number): ItemRow {
+  const seconds = 59 - index;
+  const timestamp = `2026-11-22T10:00:${String(seconds).padStart(2, '0')}.000+00:00`;
+  return itemRow({
+    id: guid(index),
+    source_url: `https://example.com/${index}`,
+    created_at: timestamp,
+    updated_at: timestamp,
+  });
+}
+
+function servedRows(count: number): ItemRow[] {
+  return Array.from({ length: count }, (_, index) => listRow(index));
+}
+
+function fieldRow(index: number, itemId = ITEM_ID): FieldRow {
+  return {
+    id: guid(1000 + index),
+    item_id: itemId,
+    field_name: 'ingredient',
+    field_value: 'noodles',
+    confidence: 0.9,
+    evidence_source: 'asr',
+    evidence_ref: '12.4s',
+    verified: false,
+    user_corrected: false,
+    created_at: TS,
+    updated_at: TS,
+  };
+}
+
+function transcriptRow(index: number, itemId = ITEM_ID): TranscriptRow {
+  return {
+    id: guid(2000 + index),
+    item_id: itemId,
+    start_seconds: 1.5 + index,
+    end_seconds: 3.5 + index,
+    text: '先煲水',
+    language: 'yue',
+    created_at: TS,
+    updated_at: TS,
+  };
 }
 
 function expectNewestFirst(items: SavedItem[]) {
-  expect(items.map((item) => item.id)).toEqual(items.map((_, index) => `item-${index}`));
+  expect(items.map((item) => item.id)).toEqual(items.map((_, index) => guid(index)));
+}
+
+interface DataApiError {
+  code?: string;
+  message?: string;
+}
+
+interface QueryResult {
+  data: unknown;
+  error: DataApiError | null;
+}
+
+interface QueryOp {
+  method: string;
+  args: unknown[];
+}
+
+interface QueryRecord {
+  table: string;
+  ops: QueryOp[];
+}
+
+class FakeQuery implements PromiseLike<QueryResult> {
+  readonly ops: QueryOp[] = [];
+
+  constructor(
+    private readonly table: string,
+    private readonly plan: Record<string, QueryResult[]>,
+  ) {}
+
+  select(...args: unknown[]): this {
+    return this.record('select', args);
+  }
+
+  order(...args: unknown[]): this {
+    return this.record('order', args);
+  }
+
+  limit(...args: unknown[]): this {
+    return this.record('limit', args);
+  }
+
+  eq(...args: unknown[]): this {
+    return this.record('eq', args);
+  }
+
+  range(...args: unknown[]): this {
+    return this.record('range', args);
+  }
+
+  delete(...args: unknown[]): this {
+    return this.record('delete', args);
+  }
+
+  maybeSingle(...args: unknown[]): this {
+    return this.record('maybeSingle', args);
+  }
+
+  returns(...args: unknown[]): this {
+    return this.record('returns', args);
+  }
+
+  then<TResult1 = QueryResult, TResult2 = never>(
+    onfulfilled?: ((value: QueryResult) => TResult1 | PromiseLike<TResult1>) | null,
+    onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+  ): Promise<TResult1 | TResult2> {
+    const queue = this.plan[this.table];
+    const result = queue?.shift() ?? { data: null, error: null };
+    return Promise.resolve(result).then(onfulfilled, onrejected);
+  }
+
+  private record(method: string, args: unknown[]): this {
+    this.ops.push({ method, args });
+    return this;
+  }
+}
+
+interface FakeClient {
+  from: (table: string) => FakeQuery;
+  calls: QueryRecord[];
+}
+
+function fakeClient(plan: Record<string, QueryResult[]>): FakeClient {
+  const calls: QueryRecord[] = [];
+  const from = (table: string): FakeQuery => {
+    const query = new FakeQuery(table, plan);
+    calls.push({ table, ops: query.ops });
+    return query;
+  };
+  return { from, calls };
+}
+
+let fake: FakeClient;
+
+function useFake(plan: Record<string, QueryResult[]>) {
+  fake = fakeClient(plan);
+  createUserClientMock.mockReturnValue({ from: fake.from });
+}
+
+function opsFor(table: string): QueryOp[][] {
+  return fake.calls.filter((call) => call.table === table).map((call) => call.ops);
+}
+
+function firstOps(table: string): QueryOp[] {
+  return opsFor(table)[0] ?? [];
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
-  from.mockReturnValue({ select });
-  select.mockReturnValue({ order });
-  order.mockReturnValue({ limit });
-  limit.mockReturnValue({ returns });
+  useFake({});
 });
 
 describe('listItemsForUser', () => {
   it('returns the 20 newest items and hasMore false when the page is not full', async () => {
-    returns.mockResolvedValue({ data: servedRows(20), error: null });
+    useFake({ saved_items: [{ data: servedRows(20), error: null }] });
 
-    const page = await listItemsForUser('token-1');
+    const page = await listItemsForUser(TOKEN);
 
     expect(page.items).toHaveLength(20);
     expect(page.hasMore).toBe(false);
     expectNewestFirst(page.items);
-    expect(order).toHaveBeenCalledWith('created_at', { ascending: false });
+    expect(firstOps('saved_items')).toContainEqual({
+      method: 'select',
+      args: [ITEM_COLUMNS],
+    });
+    expect(firstOps('saved_items')).toContainEqual({
+      method: 'order',
+      args: ['created_at', { ascending: false }],
+    });
   });
 
   it('probes 21 rows and reports hasMore true while returning only 20', async () => {
-    returns.mockResolvedValue({ data: servedRows(21), error: null });
+    useFake({ saved_items: [{ data: servedRows(21), error: null }] });
 
-    const page = await listItemsForUser('token-1');
+    const page = await listItemsForUser(TOKEN);
 
-    expect(limit).toHaveBeenCalledWith(21);
+    expect(firstOps('saved_items')).toContainEqual({ method: 'limit', args: [21] });
     expect(page.items).toHaveLength(20);
-    expect(page.items.at(-1)?.id).toBe('item-19');
+    expect(page.items.at(-1)?.id).toBe(guid(19));
     expect(page.hasMore).toBe(true);
   });
 
   it('returns an empty page when the query returns no rows', async () => {
-    returns.mockResolvedValue({ data: null, error: null });
+    useFake({ saved_items: [{ data: null, error: null }] });
 
-    const page = await listItemsForUser('token-1');
+    const page = await listItemsForUser(TOKEN);
 
     expect(page.items).toEqual([]);
     expect(page.hasMore).toBe(false);
   });
 
   it('propagates the upstream error code', async () => {
-    returns.mockResolvedValue({
-      data: null,
-      error: { code: 'PGRST301', message: 'JWT expired' },
+    useFake({
+      saved_items: [{ data: null, error: { code: 'PGRST301', message: 'JWT expired' } }],
     });
 
-    await expect(listItemsForUser('token-1')).rejects.toMatchObject({
+    await expect(listItemsForUser(TOKEN)).rejects.toMatchObject({
       code: 'PGRST301',
       message: 'JWT expired',
+    });
+  });
+});
+
+describe('getItemDetailForUser', () => {
+  it('returns the exact detail shape and scopes the parent by id and owner', async () => {
+    useFake({
+      saved_items: [
+        {
+          data: itemRow({
+            highlights: ['boil water', 42],
+            capture_state: {
+              completedSteps: ['caption', 'transcript', 'ocr'],
+              failureReason: null,
+            },
+          }),
+          error: null,
+        },
+      ],
+      extracted_fields: [{ data: [fieldRow(1)], error: null }],
+      transcript_segments: [{ data: [transcriptRow(1)], error: null }],
+    });
+
+    const detail = await getItemDetailForUser(TOKEN, USER_ID, ITEM_ID);
+
+    expect(detail).toEqual({
+      item: {
+        id: ITEM_ID,
+        userId: USER_ID,
+        sourceUrl: 'https://example.com/reel/1',
+        sourcePlatform: 'instagram',
+        contentType: 'media',
+        title: null,
+        caption: null,
+        highlights: ['boil water', 42],
+        labels: [],
+        status: 'done',
+        transcriptStatus: 'processed',
+        createdAt: TS,
+        updatedAt: TS,
+        statusReason: null,
+        captureState: {
+          completedSteps: ['caption', 'transcript', 'ocr'],
+          failureReason: null,
+        },
+      },
+      fields: [
+        {
+          id: guid(1001),
+          itemId: ITEM_ID,
+          fieldName: 'ingredient',
+          fieldValue: 'noodles',
+          confidence: 0.9,
+          evidenceSource: 'asr',
+          evidenceRef: '12.4s',
+          verified: false,
+          userCorrected: false,
+          createdAt: TS,
+          updatedAt: TS,
+        },
+      ],
+      transcript: [
+        {
+          id: guid(2001),
+          itemId: ITEM_ID,
+          startSeconds: 2.5,
+          endSeconds: 4.5,
+          text: '先煲水',
+          language: 'yue',
+          createdAt: TS,
+          updatedAt: TS,
+        },
+      ],
+    });
+
+    expect(firstOps('saved_items')).toContainEqual({
+      method: 'select',
+      args: [ITEM_COLUMNS],
+    });
+    expect(firstOps('saved_items')).toContainEqual({ method: 'eq', args: ['id', ITEM_ID] });
+    expect(firstOps('saved_items')).toContainEqual({
+      method: 'eq',
+      args: ['user_id', USER_ID],
+    });
+    expect(firstOps('saved_items')).toContainEqual({ method: 'maybeSingle', args: [] });
+    expect(firstOps('extracted_fields')).toContainEqual({
+      method: 'select',
+      args: [FIELD_COLUMNS],
+    });
+    expect(firstOps('extracted_fields')).toContainEqual({
+      method: 'eq',
+      args: ['item_id', ITEM_ID],
+    });
+    expect(firstOps('extracted_fields')).toContainEqual({
+      method: 'order',
+      args: ['created_at', { ascending: true }],
+    });
+    expect(firstOps('extracted_fields')).toContainEqual({
+      method: 'order',
+      args: ['id', { ascending: true }],
+    });
+    expect(firstOps('extracted_fields')).toContainEqual({ method: 'range', args: [0, 499] });
+    expect(firstOps('transcript_segments')).toContainEqual({
+      method: 'select',
+      args: [TRANSCRIPT_COLUMNS],
+    });
+    expect(firstOps('transcript_segments')).toContainEqual({
+      method: 'eq',
+      args: ['item_id', ITEM_ID],
+    });
+    expect(firstOps('transcript_segments')).toContainEqual({
+      method: 'order',
+      args: ['start_seconds', { ascending: true }],
+    });
+    expect(firstOps('transcript_segments')).toContainEqual({
+      method: 'order',
+      args: ['id', { ascending: true }],
+    });
+    expect(firstOps('transcript_segments')).toContainEqual({
+      method: 'range',
+      args: [0, 499],
+    });
+  });
+
+  it('returns empty child arrays and tolerates a null highlights array', async () => {
+    useFake({
+      saved_items: [{ data: itemRow({ highlights: null }), error: null }],
+      extracted_fields: [{ data: null, error: null }],
+      transcript_segments: [{ data: [], error: null }],
+    });
+
+    const detail = await getItemDetailForUser(TOKEN, USER_ID, ITEM_ID);
+
+    expect(detail?.fields).toEqual([]);
+    expect(detail?.transcript).toEqual([]);
+    expect(detail?.item.highlights).toEqual([]);
+    expect(detail?.item.captureState).toBeNull();
+  });
+
+  it('returns null and does not read children when the parent is not visible', async () => {
+    useFake({ saved_items: [{ data: null, error: null }] });
+
+    const detail = await getItemDetailForUser(TOKEN, USER_ID, ITEM_ID);
+
+    expect(detail).toBeNull();
+    expect(fake.calls.map((call) => call.table)).toEqual(['saved_items']);
+  });
+
+  it('pages extracted fields past the 500-row range until a short page', async () => {
+    const firstPage = Array.from({ length: 500 }, (_, index) => fieldRow(index));
+    const secondPage = [fieldRow(500)];
+
+    useFake({
+      saved_items: [{ data: itemRow(), error: null }],
+      extracted_fields: [
+        { data: firstPage, error: null },
+        { data: secondPage, error: null },
+      ],
+      transcript_segments: [{ data: [], error: null }],
+    });
+
+    const detail = await getItemDetailForUser(TOKEN, USER_ID, ITEM_ID);
+
+    expect(detail?.fields).toHaveLength(501);
+    const ranges = opsFor('extracted_fields').map(
+      (ops) => ops.find((op) => op.method === 'range')?.args,
+    );
+    expect(ranges).toEqual([
+      [0, 499],
+      [500, 999],
+    ]);
+  });
+
+  it('pages transcript segments past the 500-row range until a short page', async () => {
+    const firstPage = Array.from({ length: 500 }, (_, index) => transcriptRow(index));
+    const secondPage = [transcriptRow(500)];
+
+    useFake({
+      saved_items: [{ data: itemRow(), error: null }],
+      extracted_fields: [{ data: [], error: null }],
+      transcript_segments: [
+        { data: firstPage, error: null },
+        { data: secondPage, error: null },
+      ],
+    });
+
+    const detail = await getItemDetailForUser(TOKEN, USER_ID, ITEM_ID);
+
+    expect(detail?.transcript).toHaveLength(501);
+    const ranges = opsFor('transcript_segments').map(
+      (ops) => ops.find((op) => op.method === 'range')?.args,
+    );
+    expect(ranges).toEqual([
+      [0, 499],
+      [500, 999],
+    ]);
+  });
+
+  it('throws when a child query fails instead of returning an empty array', async () => {
+    useFake({
+      saved_items: [{ data: itemRow(), error: null }],
+      extracted_fields: [{ data: null, error: { code: 'XX000', message: 'child failed' } }],
+    });
+
+    await expect(getItemDetailForUser(TOKEN, USER_ID, ITEM_ID)).rejects.toMatchObject({
+      code: 'XX000',
+      message: 'child failed',
+    });
+    expect(fake.calls.map((call) => call.table)).toEqual(['saved_items', 'extracted_fields']);
+  });
+
+  it('throws when a non-null capture state is malformed', async () => {
+    useFake({
+      saved_items: [
+        {
+          data: itemRow({
+            capture_state: { completedSteps: ['representation'], failureReason: null },
+          }),
+          error: null,
+        },
+      ],
+    });
+
+    await expect(getItemDetailForUser(TOKEN, USER_ID, ITEM_ID)).rejects.toThrow();
+    expect(fake.calls.map((call) => call.table)).toEqual(['saved_items']);
+  });
+});
+
+describe('deleteItemForUser', () => {
+  it('deletes by id and owner and reports success when a row is returned', async () => {
+    useFake({ saved_items: [{ data: { id: ITEM_ID }, error: null }] });
+
+    const deleted = await deleteItemForUser(TOKEN, USER_ID, ITEM_ID);
+
+    expect(deleted).toBe(true);
+    expect(firstOps('saved_items')).toContainEqual({ method: 'delete', args: [] });
+    expect(firstOps('saved_items')).toContainEqual({ method: 'eq', args: ['id', ITEM_ID] });
+    expect(firstOps('saved_items')).toContainEqual({
+      method: 'eq',
+      args: ['user_id', USER_ID],
+    });
+    expect(firstOps('saved_items')).toContainEqual({ method: 'select', args: ['id'] });
+    expect(firstOps('saved_items')).toContainEqual({ method: 'maybeSingle', args: [] });
+  });
+
+  it('reports false when no visible row was deleted', async () => {
+    useFake({ saved_items: [{ data: null, error: null }] });
+
+    await expect(deleteItemForUser(TOKEN, USER_ID, ITEM_ID)).resolves.toBe(false);
+  });
+
+  it('propagates a delete query failure', async () => {
+    useFake({
+      saved_items: [{ data: null, error: { code: '42501', message: 'permission denied' } }],
+    });
+
+    await expect(deleteItemForUser(TOKEN, USER_ID, ITEM_ID)).rejects.toMatchObject({
+      code: '42501',
+      message: 'permission denied',
     });
   });
 });

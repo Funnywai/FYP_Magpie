@@ -25,6 +25,16 @@ pnpm db:start      # start local Supabase (Docker)
 pnpm db:reset      # apply migrations + seed
 ```
 
+## Deployment: capture worker
+
+The backend must run as exactly one instance. The capture queue is in-process;
+`refreshProcessing` reclaims any processing row and bumps `updated_at`, so a second replica would
+steal live claims, duplicate provider work, and share `os.tmpdir()/magpie/{itemId}`. Do not scale
+horizontally until a DB lease/claim token ships.
+
+> **Local development:** running the real worker locally may claim and terminalize queued rows in
+> the shared local DB.
+
 ## Common commands
 
 | Command | Purpose |

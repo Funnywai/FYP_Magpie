@@ -1,0 +1,457 @@
+import {
+  CAPTURE_STEPS,
+  transcriptStatusSchema,
+  type CaptureState,
+  type CaptureStep,
+  type SavedItem,
+  type TranscriptStatus,
+} from '@magpie/shared';
+
+import { narrowDataApiError } from '../errors.js';
+import { hasSupportedInstagramPath } from './source.js';
+
+export interface CaptureScanRow {
+  id: string;
+  userId: string;
+  status: 'queued' | 'processing';
+  updatedAt: string;
+}
+
+export interface CaptureTarget {
+  id: string;
+  userId: string;
+  updatedAt: string;
+}
+
+export type ClaimResult =
+  | { kind: 'claimed'; item: SavedItem }
+  | { kind: 'lost' }
+  | { kind: 'invalid_state'; target: CaptureTarget };
+
+export interface CaptureCheckpoint {
+  completedSteps: CaptureStep[];
+  transcriptStatus: TranscriptStatus;
+  title?: string | null;
+  caption?: string | null;
+}
+
+export type CaptureCompletionMode =
+  'caption_only_video' | 'caption_only_image' | 'media_with_audio' | 'media_without_audio';
+
+export type CaptureOutcome =
+  | { kind: 'done'; mode: CaptureCompletionMode }
+  | { kind: 'needs_media'; failureReason: string; statusReason: string }
+  | { kind: 'failed'; failureReason: string; statusReason: string };
+
+export type RunCapture = (
+  item: SavedItem,
+  checkpoint: (progress: CaptureCheckpoint) => Promise<void>,
+) => Promise<CaptureOutcome>;
+
+export interface TerminalWrite {
+  status: 'done' | 'needs_media' | 'failed';
+  statusReason: string | null;
+  transcriptStatus: TranscriptStatus;
+  captureState: CaptureState;
+}
+
+export interface CaptureStore {
+  scanBatch(afterId: string | null, limit: number): Promise<CaptureScanRow[]>;
+  claimQueued(row: CaptureScanRow): Promise<ClaimResult>;
+  refreshProcessing(row: CaptureScanRow): Promise<ClaimResult>;
+  checkpoint(item: SavedItem, progress: CaptureCheckpoint): Promise<SavedItem | null>;
+  finish(target: CaptureTarget, terminal: TerminalWrite): Promise<boolean>;
+  finishInvalid(target: CaptureTarget, terminal: TerminalWrite): Promise<boolean>;
+}
+
+export interface CaptureWorker {
+  reserve(itemId: string): void;
+  release(itemId: string): void;
+  wake(): void;
+  start(): void;
+  stop(): void;
+  drain(): Promise<void>;
+}
+
+/** The row disappeared or the guarded write lost its expected `updated_at`. */
+export class ClaimLostError extends Error {
+  constructor(message = 'Capture claim lost') {
+    super(message);
+    this.name = 'ClaimLostError';
+  }
+}
+
+/** A transport/storage failure while persisting progress; never terminalizable. */
+export class CaptureStorageError extends Error {
+  constructor(message = 'Capture storage failure', options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'CaptureStorageError';
+  }
+}
+
+/** A runner supplied progress that broke the ordering or monotonicity contract. */
+export class CheckpointValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CheckpointValidationError';
+  }
+}
+
+const SCAN_BATCH_SIZE = 25;
+const DEFAULT_INTERVAL_MS = 30_000;
+const CAPTURE_FAILED = 'capture_failed';
+const SAFE_FAILED_REASON = 'Capture failed. Try sharing the link again.';
+
+/** Log only a provider/PostgREST code and message; never payloads or credentials. */
+function logSwallowedError(scope: string, error: unknown): void {
+  const { code, message } = narrowDataApiError(error);
+  console.error(`[capture-worker] ${scope} failed:`, code, message);
+}
+
+const DONE_REQUIREMENTS: Record<
+  CaptureCompletionMode,
+  { steps: readonly CaptureStep[]; transcriptStatus: TranscriptStatus }
+> = {
+  caption_only_video: { steps: ['caption'], transcriptStatus: 'skipped' },
+  caption_only_image: { steps: ['caption'], transcriptStatus: 'not_applicable' },
+  media_with_audio: { steps: ['caption', 'transcript', 'ocr'], transcriptStatus: 'processed' },
+  media_without_audio: { steps: ['caption', 'ocr'], transcriptStatus: 'not_applicable' },
+};
+
+function validateCheckpoint(
+  progress: CaptureCheckpoint,
+  existing: readonly CaptureStep[],
+): CaptureCheckpoint {
+  if (!Array.isArray(progress.completedSteps)) {
+    throw new CheckpointValidationError('completedSteps must be an array');
+  }
+
+  const transcript = transcriptStatusSchema.safeParse(progress.transcriptStatus);
+  if (!transcript.success) {
+    throw new CheckpointValidationError('invalid transcript status');
+  }
+
+  let previousIndex = -1;
+  const steps = progress.completedSteps;
+  for (const step of steps) {
+    const index = CAPTURE_STEPS.indexOf(step);
+    if (index === -1) {
+      throw new CheckpointValidationError(`unknown capture step: ${String(step)}`);
+    }
+    if (index <= previousIndex) {
+      throw new CheckpointValidationError('completed steps must be unique and ordered');
+    }
+    previousIndex = index;
+  }
+
+  for (const step of existing) {
+    if (!steps.includes(step)) {
+      throw new CheckpointValidationError('completed steps must be monotonic');
+    }
+  }
+
+  const normalized: CaptureCheckpoint = {
+    completedSteps: [...steps],
+    transcriptStatus: transcript.data,
+  };
+  if (progress.title !== undefined) normalized.title = progress.title;
+  if (progress.caption !== undefined) normalized.caption = progress.caption;
+  return normalized;
+}
+
+function isValidDone(item: SavedItem, mode: CaptureCompletionMode): boolean {
+  const requirement = DONE_REQUIREMENTS[mode];
+  if (!requirement) return false;
+  const completed = item.captureState?.completedSteps ?? [];
+  if (!requirement.steps.every((step) => completed.includes(step))) return false;
+  return item.transcriptStatus === requirement.transcriptStatus;
+}
+
+function safeFailed(item: SavedItem | null): TerminalWrite {
+  return {
+    status: 'failed',
+    statusReason: SAFE_FAILED_REASON,
+    transcriptStatus: item?.transcriptStatus ?? 'pending',
+    captureState: {
+      completedSteps: [...(item?.captureState?.completedSteps ?? [])],
+      failureReason: CAPTURE_FAILED,
+    },
+  };
+}
+
+function buildTerminal(item: SavedItem, outcome: CaptureOutcome): TerminalWrite {
+  switch (outcome.kind) {
+    case 'done': {
+      if (!isValidDone(item, outcome.mode)) return safeFailed(item);
+      return {
+        status: 'done',
+        statusReason: null,
+        transcriptStatus: item.transcriptStatus,
+        captureState: {
+          completedSteps: [...(item.captureState?.completedSteps ?? [])],
+          failureReason: null,
+        },
+      };
+    }
+    case 'needs_media':
+    case 'failed': {
+      const machine = typeof outcome.failureReason === 'string' ? outcome.failureReason.trim() : '';
+      const userMessage =
+        typeof outcome.statusReason === 'string' ? outcome.statusReason.trim() : '';
+      if (machine.length === 0 || userMessage.length === 0) return safeFailed(item);
+      return {
+        status: outcome.kind,
+        statusReason: userMessage,
+        transcriptStatus: item.transcriptStatus,
+        captureState: {
+          completedSteps: [...(item.captureState?.completedSteps ?? [])],
+          failureReason: machine,
+        },
+      };
+    }
+    default:
+      return safeFailed(item);
+  }
+}
+
+function targetOf(item: SavedItem): CaptureTarget {
+  return { id: item.id, userId: item.userId, updatedAt: item.updatedAt };
+}
+
+/** Internal sentinel: stop the current drain without writing a terminal row. */
+class DrainHalted extends Error {}
+
+interface RetainedTerminal {
+  target: CaptureTarget;
+  terminal: TerminalWrite;
+  invalid: boolean;
+}
+
+class SupabaseCaptureWorker implements CaptureWorker {
+  private readonly reserved = new Set<string>();
+  private readonly active = new Set<string>();
+  private readonly retained = new Map<string, RetainedTerminal>();
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private inFlight: Promise<void> | null = null;
+  private draining = false;
+  private pendingWake = false;
+  private stopped = false;
+
+  constructor(
+    private readonly store: CaptureStore,
+    private readonly runCapture: RunCapture,
+    private readonly intervalMs: number,
+  ) {}
+
+  reserve(itemId: string): void {
+    this.reserved.add(itemId);
+  }
+
+  release(itemId: string): void {
+    this.reserved.delete(itemId);
+    this.wake();
+  }
+
+  wake(): void {
+    if (this.stopped) return;
+    if (this.draining) {
+      this.pendingWake = true;
+      return;
+    }
+    this.beginDrain();
+  }
+
+  start(): void {
+    if (this.stopped || this.timer !== null) return;
+    this.timer = setInterval(() => this.wake(), this.intervalMs);
+    this.timer.unref?.();
+    this.wake();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.pendingWake = false;
+    if (this.timer !== null) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  async drain(): Promise<void> {
+    if (this.stopped) {
+      if (this.inFlight) await this.inFlight;
+      return;
+    }
+    if (!this.draining && this.inFlight === null) this.beginDrain();
+    while (this.inFlight) {
+      await this.inFlight;
+    }
+  }
+
+  private beginDrain(): void {
+    this.draining = true;
+    const run = this.doDrain()
+      .catch((error: unknown) => {
+        if (!(error instanceof DrainHalted)) logSwallowedError('drain', error);
+      })
+      .finally(() => {
+        this.draining = false;
+        this.inFlight = null;
+        if (this.pendingWake && !this.stopped) {
+          this.pendingWake = false;
+          this.beginDrain();
+        }
+      });
+    this.inFlight = run;
+  }
+
+  private async doDrain(): Promise<void> {
+    if (this.stopped) return;
+    const retried = await this.retryRetained();
+    if (!retried || this.stopped) return;
+
+    let afterId: string | null = null;
+    for (;;) {
+      if (this.stopped) return;
+      const batch = await this.store.scanBatch(afterId, SCAN_BATCH_SIZE);
+      if (batch.length === 0) return;
+
+      for (const row of batch) {
+        if (this.stopped) return;
+        afterId = row.id;
+        if (this.reserved.has(row.id) || this.active.has(row.id) || this.retained.has(row.id)) {
+          continue;
+        }
+        await this.processRow(row);
+      }
+
+      if (batch.length < SCAN_BATCH_SIZE) return;
+    }
+  }
+
+  private async retryRetained(): Promise<boolean> {
+    for (const [id, entry] of [...this.retained]) {
+      if (this.stopped) return false;
+      try {
+        if (entry.invalid) {
+          await this.store.finishInvalid(entry.target, entry.terminal);
+        } else {
+          await this.store.finish(entry.target, entry.terminal);
+        }
+        this.retained.delete(id);
+      } catch (error) {
+        logSwallowedError('retry', error);
+        // Keep the exact write and end this sweep before touching new work.
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async processRow(row: CaptureScanRow): Promise<void> {
+    this.active.add(row.id);
+    try {
+      const claim =
+        row.status === 'queued'
+          ? await this.store.claimQueued(row)
+          : await this.store.refreshProcessing(row);
+
+      if (claim.kind === 'lost') return;
+      if (claim.kind === 'invalid_state') {
+        await this.writeTerminal(claim.target, safeFailed(null), true);
+        return;
+      }
+
+      let current = claim.item;
+      let lost = false;
+      let storageFailure = false;
+
+      const checkpoint = async (progress: CaptureCheckpoint): Promise<void> => {
+        const validated = validateCheckpoint(progress, current.captureState?.completedSteps ?? []);
+        let updated: SavedItem | null;
+        try {
+          updated = await this.store.checkpoint(current, validated);
+        } catch (error) {
+          logSwallowedError('checkpoint', error);
+          storageFailure = true;
+          throw new CaptureStorageError('Checkpoint write failed', { cause: error });
+        }
+        if (updated === null) {
+          lost = true;
+          throw new ClaimLostError();
+        }
+        current = updated;
+      };
+
+      let outcome: CaptureOutcome;
+      try {
+        outcome = await this.runCapture(claim.item, checkpoint);
+      } catch (error) {
+        if (error instanceof ClaimLostError || lost) return;
+        if (error instanceof CaptureStorageError || storageFailure) throw new DrainHalted();
+        outcome = {
+          kind: 'failed',
+          failureReason: CAPTURE_FAILED,
+          statusReason: SAFE_FAILED_REASON,
+        };
+      }
+
+      if (lost) return;
+      if (storageFailure) throw new DrainHalted();
+
+      await this.writeTerminal(targetOf(current), buildTerminal(current, outcome), false);
+    } finally {
+      this.active.delete(row.id);
+    }
+  }
+
+  private async writeTerminal(
+    target: CaptureTarget,
+    terminal: TerminalWrite,
+    invalid: boolean,
+  ): Promise<void> {
+    try {
+      if (invalid) {
+        await this.store.finishInvalid(target, terminal);
+      } else {
+        await this.store.finish(target, terminal);
+      }
+    } catch (error) {
+      logSwallowedError('terminal', error);
+      this.retained.set(target.id, { target, terminal, invalid });
+      throw new DrainHalted();
+    }
+  }
+}
+
+export function createCaptureWorker(deps: {
+  store: CaptureStore;
+  runCapture: RunCapture;
+  intervalMs?: number;
+}): CaptureWorker {
+  return new SupabaseCaptureWorker(
+    deps.store,
+    deps.runCapture,
+    deps.intervalMs ?? DEFAULT_INTERVAL_MS,
+  );
+}
+
+/**
+ * Part 2 default runner: honest terminal failure until Part 3/4 supplies real
+ * capture. It never checkpoints fabricated caption/transcript/OCR progress.
+ */
+export const defaultRunCapture: RunCapture = async (item) => {
+  if (item.sourcePlatform === 'instagram' && !hasSupportedInstagramPath(item.sourceUrl)) {
+    return {
+      kind: 'failed',
+      failureReason: 'unsupported_url',
+      statusReason: 'Share a direct Instagram reel or post link and try again.',
+    };
+  }
+  return {
+    kind: 'failed',
+    failureReason: 'capture_not_implemented',
+    statusReason:
+      'Capture processing is not available yet. Save the link again once capture is available.',
+  };
+};

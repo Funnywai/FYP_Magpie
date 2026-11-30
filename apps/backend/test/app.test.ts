@@ -26,6 +26,24 @@ describe('GET /api/items', () => {
   });
 });
 
+describe('POST /api/capture', () => {
+  it('returns 401 without a Bearer token (capture is mounted behind auth)', async () => {
+    const res = await app.request('/api/capture', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/x' }),
+    });
+
+    expect(res.status).toBe(401);
+    await expect(res.json()).resolves.toEqual({
+      error: {
+        code: 'UNAUTHENTICATED',
+        message: 'Missing or malformed Authorization header',
+      },
+    });
+  });
+});
+
 describe('unknown routes', () => {
   it('returns the error envelope instead of plain text', async () => {
     const res = await app.request('/api/nope');

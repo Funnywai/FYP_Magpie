@@ -1,14 +1,21 @@
-import type {
-  ContentType,
-  ItemStatus,
-  SavedItem,
-  SourcePlatform,
-  TranscriptStatus,
+import {
+  captureStateSchema,
+  itemDetailResponseSchema,
+  type CaptureState,
+  type ContentType,
+  type ExtractedField,
+  type ItemDetailResponse,
+  type ItemStatus,
+  type Language,
+  type SavedItem,
+  type SourcePlatform,
+  type TranscriptSegment,
+  type TranscriptStatus,
 } from '@magpie/shared';
 
 import { createUserClient } from './client.js';
 
-const ITEM_COLUMNS = [
+export const ITEM_COLUMNS = [
   'id',
   'user_id',
   'source_url',
@@ -26,7 +33,35 @@ const ITEM_COLUMNS = [
   'capture_state',
 ].join(',');
 
-interface SavedItemRow {
+const EXTRACTED_FIELD_COLUMNS = [
+  'id',
+  'item_id',
+  'field_name',
+  'field_value',
+  'confidence',
+  'evidence_source',
+  'evidence_ref',
+  'verified',
+  'user_corrected',
+  'created_at',
+  'updated_at',
+].join(',');
+
+const TRANSCRIPT_SEGMENT_COLUMNS = [
+  'id',
+  'item_id',
+  'start_seconds',
+  'end_seconds',
+  'text',
+  'language',
+  'created_at',
+  'updated_at',
+].join(',');
+
+/** Keep child reads under the local PostgREST 1,000-row response cap. */
+const CHILD_PAGE_SIZE = 500;
+
+export interface SavedItemRow {
   id: string;
   user_id: string;
   source_url: string;
@@ -44,7 +79,33 @@ interface SavedItemRow {
   capture_state: unknown;
 }
 
-function toSavedItem(row: SavedItemRow): SavedItem {
+interface ExtractedFieldRow {
+  id: string;
+  item_id: string;
+  field_name: string;
+  field_value: string | null;
+  confidence: number;
+  evidence_source: ExtractedField['evidenceSource'];
+  evidence_ref: string;
+  verified: boolean;
+  user_corrected: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+interface TranscriptSegmentRow {
+  id: string;
+  item_id: string;
+  start_seconds: number;
+  end_seconds: number;
+  text: string;
+  language: Language;
+  created_at: string;
+  updated_at: string;
+}
+
+export function toSavedItem(row: SavedItemRow): SavedItem {
+  const captureState: CaptureState | null = captureStateSchema.nullable().parse(row.capture_state);
   return {
     id: row.id,
     userId: row.user_id,
@@ -60,8 +121,41 @@ function toSavedItem(row: SavedItemRow): SavedItem {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     statusReason: row.status_reason,
-    captureState: (row.capture_state as SavedItem['captureState']) ?? null,
+    captureState,
   };
+}
+
+function toExtractedField(row: ExtractedFieldRow): ExtractedField {
+  return {
+    id: row.id,
+    itemId: row.item_id,
+    fieldName: row.field_name,
+    fieldValue: row.field_value,
+    confidence: row.confidence,
+    evidenceSource: row.evidence_source,
+    evidenceRef: row.evidence_ref,
+    verified: row.verified,
+    userCorrected: row.user_corrected,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toTranscriptSegment(row: TranscriptSegmentRow): TranscriptSegment {
+  return {
+    id: row.id,
+    itemId: row.item_id,
+    startSeconds: row.start_seconds,
+    endSeconds: row.end_seconds,
+    text: row.text,
+    language: row.language,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function throwQueryError(error: { code?: string; message?: string }): never {
+  throw Object.assign(new Error(error.message), { code: error.code });
 }
 
 const PAGE_SIZE = 20;
@@ -84,7 +178,7 @@ export async function listItemsForUser(accessToken: string): Promise<ItemsPage> 
     .limit(PROBE_LIMIT)
     .returns<SavedItemRow[]>();
 
-  if (error) throw Object.assign(new Error(error.message), { code: error.code });
+  if (error) throwQueryError(error);
 
   const rows = data ?? [];
 
@@ -92,4 +186,142 @@ export async function listItemsForUser(accessToken: string): Promise<ItemsPage> 
     items: rows.slice(0, PAGE_SIZE).map(toSavedItem),
     hasMore: rows.length > PAGE_SIZE,
   };
+}
+
+async function listExtractedFields(
+  db: ReturnType<typeof createUserClient>,
+  itemId: string,
+): Promise<ExtractedFieldRow[]> {
+  const rows: ExtractedFieldRow[] = [];
+
+  for (let from = 0; ; from += CHILD_PAGE_SIZE) {
+    const { data, error } = await db
+      .from('extracted_fields')
+      .select(EXTRACTED_FIELD_COLUMNS)
+      .eq('item_id', itemId)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, from + CHILD_PAGE_SIZE - 1)
+      .returns<ExtractedFieldRow[]>();
+
+    if (error) throwQueryError(error);
+
+    const page = data ?? [];
+    rows.push(...page);
+    if (page.length < CHILD_PAGE_SIZE) return rows;
+  }
+}
+
+async function listTranscriptSegments(
+  db: ReturnType<typeof createUserClient>,
+  itemId: string,
+): Promise<TranscriptSegmentRow[]> {
+  const rows: TranscriptSegmentRow[] = [];
+
+  for (let from = 0; ; from += CHILD_PAGE_SIZE) {
+    const { data, error } = await db
+      .from('transcript_segments')
+      .select(TRANSCRIPT_SEGMENT_COLUMNS)
+      .eq('item_id', itemId)
+      .order('start_seconds', { ascending: true })
+      .order('id', { ascending: true })
+      .range(from, from + CHILD_PAGE_SIZE - 1)
+      .returns<TranscriptSegmentRow[]>();
+
+    if (error) throwQueryError(error);
+
+    const page = data ?? [];
+    rows.push(...page);
+    if (page.length < CHILD_PAGE_SIZE) return rows;
+  }
+}
+
+/** Owner-scoped detail. RLS plus the explicit owner filter hide foreign rows. */
+export async function getItemDetailForUser(
+  accessToken: string,
+  userId: string,
+  itemId: string,
+): Promise<ItemDetailResponse | null> {
+  const db = createUserClient(accessToken);
+
+  const { data: parent, error: parentError } = await db
+    .from('saved_items')
+    .select(ITEM_COLUMNS)
+    .eq('id', itemId)
+    .eq('user_id', userId)
+    .maybeSingle<SavedItemRow>();
+
+  if (parentError) throwQueryError(parentError);
+  if (!parent) return null;
+
+  // Parse the parent before child reads: a malformed state must fail fast.
+  const item = toSavedItem(parent);
+
+  const fieldRows = await listExtractedFields(db, itemId);
+  const transcriptRows = await listTranscriptSegments(db, itemId);
+
+  return itemDetailResponseSchema.parse({
+    item,
+    fields: fieldRows.map(toExtractedField),
+    transcript: transcriptRows.map(toTranscriptSegment),
+  });
+}
+
+/** Fields the capture route supplies; the insert owns the fixed queued state. */
+export interface NewCapture {
+  id: string;
+  userId: string;
+  sourceUrl: string;
+  sourcePlatform: SourcePlatform;
+}
+
+/**
+ * Insert a new queued item owned by the authenticated user. The user client and
+ * explicit owner make RLS apply; only the persisted id is returned.
+ */
+export async function insertCaptureForUser(
+  accessToken: string,
+  input: NewCapture,
+): Promise<string> {
+  const db = createUserClient(accessToken);
+
+  const { data, error } = await db
+    .from('saved_items')
+    .insert({
+      id: input.id,
+      user_id: input.userId,
+      source_url: input.sourceUrl,
+      source_platform: input.sourcePlatform,
+      status: 'queued',
+      transcript_status: 'pending',
+      status_reason: null,
+      capture_state: null,
+    })
+    .select('id')
+    .single<{ id: string }>();
+
+  if (error) throwQueryError(error);
+
+  return data.id;
+}
+
+/** Delete without a pre-read: a returned id is the only proof of ownership. */
+export async function deleteItemForUser(
+  accessToken: string,
+  userId: string,
+  itemId: string,
+): Promise<boolean> {
+  const db = createUserClient(accessToken);
+
+  const { data, error } = await db
+    .from('saved_items')
+    .delete()
+    .eq('id', itemId)
+    .eq('user_id', userId)
+    .select('id')
+    .maybeSingle<{ id: string }>();
+
+  if (error) throwQueryError(error);
+
+  return data !== null;
 }

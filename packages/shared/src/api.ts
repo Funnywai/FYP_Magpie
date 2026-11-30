@@ -60,6 +60,11 @@ export interface ItemDetailResponse {
   transcript: TranscriptSegment[];
 }
 
+/** DELETE /api/items/:id */
+export interface DeleteItemResponse {
+  ok: true;
+}
+
 /** PATCH /api/items/:id/fields/:fieldId */
 export interface CorrectFieldRequest {
   value: string;
