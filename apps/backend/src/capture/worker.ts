@@ -7,6 +7,7 @@ import {
   type TranscriptStatus,
 } from '@magpie/shared';
 
+import type { CaptureOcrRow, CaptureTranscriptRow } from '../db/capture-media.js';
 import { narrowDataApiError } from '../errors.js';
 import { hasSupportedInstagramPath } from './source.js';
 
@@ -28,6 +29,9 @@ export type ClaimResult =
   | { kind: 'lost' }
   | { kind: 'invalid_state'; target: CaptureTarget };
 
+export type CaptureStagePayload =
+  { stage: 'transcript'; rows: CaptureTranscriptRow[] } | { stage: 'ocr'; rows: CaptureOcrRow[] };
+
 export interface CaptureCheckpoint {
   completedSteps: CaptureStep[];
   transcriptStatus: TranscriptStatus;
@@ -35,6 +39,9 @@ export interface CaptureCheckpoint {
   caption?: string | null;
   embedRequestsUsed?: number;
   embedAttemptUnresolved?: boolean;
+  embedPostPagePending?: boolean;
+  igTransientVideo?: boolean;
+  stage?: CaptureStagePayload;
 }
 
 export type CaptureCompletionMode =
@@ -47,7 +54,7 @@ export type CaptureOutcome =
 
 export type RunCapture = (
   item: SavedItem,
-  checkpoint: (progress: CaptureCheckpoint) => Promise<void>,
+  checkpoint: (progress: CaptureCheckpoint) => Promise<SavedItem>,
 ) => Promise<CaptureOutcome>;
 
 export interface TerminalWrite {
@@ -181,6 +188,82 @@ function validateCheckpoint(
     throw new CheckpointValidationError('the unresolved marker requires a new reservation');
   }
 
+  const effectiveUsed = used ?? previousUsed;
+  if (progress.embedPostPagePending === true && effectiveUsed < 1) {
+    throw new CheckpointValidationError('the post-page marker requires a reserved slot');
+  }
+
+  const previousSteps = existing?.completedSteps ?? [];
+  const newlyCompleted = steps.filter((step) => !previousSteps.includes(step));
+  const transientVideo = progress.igTransientVideo ?? existing?.igTransientVideo === true;
+
+  if (progress.igTransientVideo !== undefined && typeof progress.igTransientVideo !== 'boolean') {
+    throw new CheckpointValidationError('the transient video marker must be a boolean');
+  }
+
+  if (newlyCompleted.includes('caption')) {
+    if (progress.transcriptStatus === 'processed') {
+      throw new CheckpointValidationError('a caption checkpoint cannot record a final transcript');
+    }
+    if (progress.transcriptStatus === 'pending' && progress.igTransientVideo !== true) {
+      throw new CheckpointValidationError(
+        'a pending caption checkpoint requires the transient video marker',
+      );
+    }
+    if (progress.transcriptStatus === 'skipped' && progress.igTransientVideo === true) {
+      throw new CheckpointValidationError('a transient video cannot be committed as skipped');
+    }
+  }
+
+  if (newlyCompleted.includes('transcript')) {
+    if (progress.transcriptStatus !== 'processed') {
+      throw new CheckpointValidationError('a transcript checkpoint must record processed');
+    }
+    if (transientVideo !== true) {
+      throw new CheckpointValidationError('a transcript checkpoint requires the transient marker');
+    }
+  }
+
+  if (newlyCompleted.includes('ocr')) {
+    if (!steps.includes('caption')) {
+      throw new CheckpointValidationError('ocr requires the caption checkpoint first');
+    }
+    if (
+      progress.transcriptStatus !== 'processed' &&
+      progress.transcriptStatus !== 'not_applicable'
+    ) {
+      throw new CheckpointValidationError('an ocr checkpoint needs a final transcript status');
+    }
+    if (transientVideo !== true) {
+      throw new CheckpointValidationError('ocr requires the transient video marker');
+    }
+    if (progress.transcriptStatus === 'processed' && !steps.includes('transcript')) {
+      throw new CheckpointValidationError('processed audio requires the transcript checkpoint');
+    }
+  }
+
+  if (transientVideo === true && progress.transcriptStatus === 'skipped') {
+    throw new CheckpointValidationError('a transient video cannot be downgraded to skipped');
+  }
+
+  if (progress.stage !== undefined) {
+    if (progress.stage.stage !== 'transcript' && progress.stage.stage !== 'ocr') {
+      throw new CheckpointValidationError('unknown capture stage');
+    }
+    if (!Array.isArray(progress.stage.rows)) {
+      throw new CheckpointValidationError('stage rows must be an array');
+    }
+    if (!newlyCompleted.includes(progress.stage.stage)) {
+      throw new CheckpointValidationError('a stage payload requires the first step completion');
+    }
+  }
+
+  for (const step of newlyCompleted) {
+    if ((step === 'transcript' || step === 'ocr') && progress.stage?.stage !== step) {
+      throw new CheckpointValidationError(`the ${step} step requires its stage payload`);
+    }
+  }
+
   const normalized: CaptureCheckpoint = {
     completedSteps: [...steps],
     transcriptStatus: transcript.data,
@@ -191,6 +274,13 @@ function validateCheckpoint(
   if (progress.embedAttemptUnresolved !== undefined) {
     normalized.embedAttemptUnresolved = progress.embedAttemptUnresolved;
   }
+  if (progress.embedPostPagePending !== undefined) {
+    normalized.embedPostPagePending = progress.embedPostPagePending;
+  }
+  if (progress.igTransientVideo !== undefined) {
+    normalized.igTransientVideo = progress.igTransientVideo;
+  }
+  if (progress.stage !== undefined) normalized.stage = progress.stage;
   return normalized;
 }
 
@@ -408,7 +498,7 @@ class SupabaseCaptureWorker implements CaptureWorker {
       let lost = false;
       let storageFailure = false;
 
-      const checkpoint = async (progress: CaptureCheckpoint): Promise<void> => {
+      const checkpoint = async (progress: CaptureCheckpoint): Promise<SavedItem> => {
         const validated = validateCheckpoint(progress, current.captureState);
         let updated: SavedItem | null;
         try {
@@ -423,6 +513,7 @@ class SupabaseCaptureWorker implements CaptureWorker {
           throw new ClaimLostError();
         }
         current = updated;
+        return updated;
       };
 
       let outcome: CaptureOutcome;

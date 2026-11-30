@@ -40,6 +40,19 @@ export interface CaptureState {
    * Absent means false. A true value must fail closed on restart.
    */
   embedAttemptUnresolved?: boolean;
+  /**
+   * The embed shell was durably resolved and the one post-page fallback slot
+   * is pending or in flight. A resumed job starts directly in post mode; a
+   * true value together with `embedAttemptUnresolved` means the post request
+   * was sent but its result was never recorded, so the job must fail closed.
+   */
+  embedPostPagePending?: boolean;
+  /**
+   * True when this item entered the Part 4 transient video path. It survives
+   * intermediate checkpoints so a partial job is never mistaken for a
+   * caption-only image, and is cleared when the item reaches a terminal state.
+   */
+  igTransientVideo?: boolean;
 }
 
 /** SPEC §3.3 */

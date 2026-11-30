@@ -1,4 +1,4 @@
-import { captureStateSchema, type SavedItem } from '@magpie/shared';
+import { captureStateSchema, type CaptureState, type SavedItem } from '@magpie/shared';
 
 import type {
   CaptureCheckpoint,
@@ -8,6 +8,7 @@ import type {
   ClaimResult,
   TerminalWrite,
 } from '../capture/worker.js';
+import { checkpointCaptureOcr, checkpointCaptureTranscript } from './capture-media.js';
 import { createServiceClient } from './client.js';
 import { ITEM_COLUMNS, throwQueryError, toSavedItem, type SavedItemRow } from './items.js';
 
@@ -123,7 +124,7 @@ class SupabaseCaptureStore implements CaptureStore {
   }
 
   async checkpoint(item: SavedItem, progress: CaptureCheckpoint): Promise<SavedItem | null> {
-    const captureState: Record<string, unknown> = {
+    const captureState: CaptureState = {
       completedSteps: progress.completedSteps,
       failureReason: null,
     };
@@ -131,6 +132,32 @@ class SupabaseCaptureStore implements CaptureStore {
     if (used !== undefined) captureState.embedRequestsUsed = used;
     const unresolved = progress.embedAttemptUnresolved ?? item.captureState?.embedAttemptUnresolved;
     if (unresolved !== undefined) captureState.embedAttemptUnresolved = unresolved;
+    const postPending = progress.embedPostPagePending ?? item.captureState?.embedPostPagePending;
+    if (postPending !== undefined) captureState.embedPostPagePending = postPending;
+    const transientVideo = progress.igTransientVideo ?? item.captureState?.igTransientVideo;
+    if (transientVideo !== undefined) captureState.igTransientVideo = transientVideo;
+
+    if (progress.stage !== undefined) {
+      const claim = { id: item.id, userId: item.userId, updatedAt: item.updatedAt };
+      const checkpointed =
+        progress.stage.stage === 'transcript'
+          ? await checkpointCaptureTranscript(
+              claim,
+              progress.stage.rows,
+              captureState,
+              progress.transcriptStatus,
+            )
+          : await checkpointCaptureOcr(
+              claim,
+              progress.stage.rows,
+              captureState,
+              progress.transcriptStatus,
+            );
+
+      if (checkpointed.kind === 'lost') return null;
+      if (checkpointed.kind === 'failed') throw checkpointed.error;
+      return checkpointed.item;
+    }
 
     const update: Record<string, unknown> = {
       capture_state: captureState,

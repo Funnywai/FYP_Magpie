@@ -1,13 +1,20 @@
 import type { SavedItem, TranscriptStatus } from '@magpie/shared';
 
+import { readInstagramMediaPolicy, type InstagramMediaPolicy } from '../ai/providers/config.js';
 import {
   createInstagramEmbedFetcher,
   MAX_EMBED_REQUESTS,
   type InstagramEmbedBudget,
   type InstagramEmbedDeps,
   type InstagramEmbedFailureReason,
-  type InstagramMediaType,
 } from './instagram-embed.js';
+import {
+  createInstagramMediaRunner,
+  instagramMediaFailure,
+  reconcileInterruptedInstagramMedia,
+  type InstagramMediaDeps,
+  type InstagramMediaRunner,
+} from './instagram-media.js';
 import { parseInstagramEmbed, type ParsedInstagramEmbed } from './instagram-parser.js';
 import { normalizeInstagramUrl } from './source.js';
 import {
@@ -48,40 +55,74 @@ const STATUS_REASONS: Record<InstagramRunFailure, string> = {
 
 export interface InstagramRunDeps extends InstagramEmbedDeps {
   parse?: (html: string) => ParsedInstagramEmbed;
+  mediaPolicy?: InstagramMediaPolicy;
+  media?: InstagramMediaDeps;
+  runMedia?: InstagramMediaRunner;
+  reconcilePartial?: (item: SavedItem) => Promise<void>;
 }
 
 function failed(reason: InstagramRunFailure): CaptureOutcome {
   return { kind: 'failed', failureReason: reason, statusReason: STATUS_REASONS[reason] };
 }
 
-function captionDoneMode(status: TranscriptStatus): CaptureCompletionMode | null {
-  if (status === 'not_applicable') return 'caption_only_image';
-  if (status === 'skipped') return 'caption_only_video';
-  return null;
-}
-
 function hasCompletedCaption(item: SavedItem): boolean {
   return item.captureState?.completedSteps.includes('caption') === true;
 }
 
-function completedCaptionOutcome(item: SavedItem): CaptureOutcome | null {
+type CaptionRecovery =
+  | { kind: 'done'; mode: CaptureCompletionMode }
+  | { kind: 'failed'; reason: InstagramRunFailure }
+  | { kind: 'interrupted' }
+  | null;
+
+function completedCaptionOutcome(item: SavedItem): CaptionRecovery {
   if (!hasCompletedCaption(item)) return null;
-  const mode = captionDoneMode(item.transcriptStatus);
+
   const caption = item.caption;
-  if (mode === null || caption === null || caption.trim().length === 0) {
-    return failed('caption_checkpoint_invalid');
+  if (caption === null || caption.trim().length === 0) {
+    return { kind: 'failed', reason: 'caption_checkpoint_invalid' };
   }
-  return { kind: 'done', mode };
+
+  const state = item.captureState;
+  const completed = state?.completedSteps ?? [];
+
+  if (completed.includes('ocr')) {
+    if (item.transcriptStatus === 'processed' && completed.includes('transcript')) {
+      return { kind: 'done', mode: 'media_with_audio' };
+    }
+    if (item.transcriptStatus === 'not_applicable') {
+      return { kind: 'done', mode: 'media_without_audio' };
+    }
+    return { kind: 'failed', reason: 'caption_checkpoint_invalid' };
+  }
+
+  if (state?.igTransientVideo === true) {
+    if (item.transcriptStatus === 'skipped') {
+      return { kind: 'failed', reason: 'caption_checkpoint_invalid' };
+    }
+    return { kind: 'interrupted' };
+  }
+
+  if (completed.includes('transcript')) {
+    return { kind: 'failed', reason: 'caption_checkpoint_invalid' };
+  }
+  if (item.transcriptStatus === 'not_applicable') {
+    return { kind: 'done', mode: 'caption_only_image' };
+  }
+  if (item.transcriptStatus === 'skipped') {
+    return { kind: 'done', mode: 'caption_only_video' };
+  }
+  return { kind: 'failed', reason: 'caption_checkpoint_invalid' };
 }
 
-/**
- * Part 3 is caption-only under both `MAGPIE_IG_MEDIA_POLICY=never` and the
- * documented default `video_first`; the transient media path does not exist
- * yet, so the runner reads no policy variable and needs no configuration.
- */
 export function createInstagramRunCapture(deps: InstagramRunDeps = {}): RunCapture {
   const fetchEmbed = createInstagramEmbedFetcher(deps);
   const parse = deps.parse ?? parseInstagramEmbed;
+  const mediaPolicy = deps.mediaPolicy ?? readInstagramMediaPolicy();
+  const runMedia = deps.runMedia ?? createInstagramMediaRunner(deps.media);
+  const reconcilePartial =
+    deps.reconcilePartial ??
+    ((item: SavedItem) => reconcileInterruptedInstagramMedia(item, deps.media));
 
   return async (item, checkpoint) => {
     if (item.sourcePlatform !== 'instagram') return defaultRunCapture(item, checkpoint);
@@ -90,7 +131,20 @@ export function createInstagramRunCapture(deps: InstagramRunDeps = {}): RunCaptu
     if (!destination) return failed('unsupported_url');
 
     const recovered = completedCaptionOutcome(item);
-    if (recovered !== null) return recovered;
+    if (recovered !== null) {
+      if (recovered.kind === 'done') return { kind: 'done', mode: recovered.mode };
+      if (recovered.kind === 'failed') return failed(recovered.reason);
+
+      try {
+        await reconcilePartial(item);
+      } catch (error) {
+        console.error(
+          '[instagram] media reconciliation failed:',
+          error instanceof Error ? error.name : 'unknown',
+        );
+      }
+      return instagramMediaFailure('media_interrupted');
+    }
 
     const state = item.captureState;
     if (state?.embedAttemptUnresolved === true) return failed('embed_interrupted');
@@ -100,14 +154,19 @@ export function createInstagramRunCapture(deps: InstagramRunDeps = {}): RunCaptu
 
     const steps = state?.completedSteps ?? [];
     const transcriptStatus = item.transcriptStatus;
-    let committedMediaType: InstagramMediaType | null = null;
+    let postPagePending = state?.embedPostPagePending === true;
+    let currentItem = item;
+
+    const advance = async (progress: Parameters<typeof checkpoint>[0]): Promise<void> => {
+      currentItem = await checkpoint(progress);
+    };
 
     const budget: InstagramEmbedBudget = {
       get used() {
         return used;
       },
       async reserve() {
-        await checkpoint({
+        await advance({
           completedSteps: [...steps],
           transcriptStatus,
           embedRequestsUsed: used + 1,
@@ -115,20 +174,30 @@ export function createInstagramRunCapture(deps: InstagramRunDeps = {}): RunCaptu
         });
         used += 1;
       },
-      async resolve() {
-        await checkpoint({
+      async resolve(options) {
+        const wasPending = postPagePending;
+        postPagePending = options?.postPagePending === true;
+        await advance({
           completedSteps: [...steps],
           transcriptStatus,
           embedAttemptUnresolved: false,
+          ...(wasPending || postPagePending ? { embedPostPagePending: postPagePending } : {}),
         });
       },
       async commit(caption, mediaType) {
-        committedMediaType = mediaType;
-        await checkpoint({
+        const transient = mediaPolicy === 'video_first' && mediaType === 'GraphVideo';
+        const wasPending = postPagePending;
+        postPagePending = false;
+        const nextStatus: TranscriptStatus =
+          mediaType === 'GraphImage' ? 'not_applicable' : transient ? 'pending' : 'skipped';
+
+        await advance({
           completedSteps: ['caption'],
-          transcriptStatus: mediaType === 'GraphImage' ? 'not_applicable' : 'skipped',
+          transcriptStatus: nextStatus,
           caption,
           embedAttemptUnresolved: false,
+          ...(wasPending ? { embedPostPagePending: false } : {}),
+          ...(transient ? { igTransientVideo: true } : {}),
         });
       },
     } satisfies InstagramEmbedBudget;
@@ -139,11 +208,14 @@ export function createInstagramRunCapture(deps: InstagramRunDeps = {}): RunCaptu
       shortcode: destination.shortcode,
       budget,
       parse,
+      startMode: state?.embedPostPagePending === true ? 'post' : 'embed',
     });
     if (result.kind === 'failed') return failed(result.reason);
 
-    if (committedMediaType === 'GraphImage') return { kind: 'done', mode: 'caption_only_image' };
-    if (committedMediaType === 'GraphVideo') return { kind: 'done', mode: 'caption_only_video' };
-    return failed('caption_checkpoint_invalid');
+    if (result.mediaType === 'GraphImage') return { kind: 'done', mode: 'caption_only_image' };
+    if (mediaPolicy === 'never') return { kind: 'done', mode: 'caption_only_video' };
+    if (result.videoUrl === null) return instagramMediaFailure('media_url_missing');
+
+    return runMedia({ item: currentItem, videoUrl: result.videoUrl, checkpoint });
   };
 }

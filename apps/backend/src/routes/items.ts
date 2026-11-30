@@ -10,6 +10,9 @@ import type { AuthEnv } from '../auth/require-auth.js';
 import type { ItemsPage } from '../db/items.js';
 import { apiError, mapUnknownDataApiError } from '../errors.js';
 
+/** The route only needs this narrow function; it never receives a service client. */
+export type DeleteItem = (accessToken: string, userId: string, itemId: string) => Promise<boolean>;
+
 export interface ItemsDeps {
   requireAuth: MiddlewareHandler<AuthEnv>;
   listItems: (accessToken: string) => Promise<ItemsPage>;
@@ -18,7 +21,7 @@ export interface ItemsDeps {
     userId: string,
     itemId: string,
   ) => Promise<ItemDetailResponse | null>;
-  deleteItem: (accessToken: string, userId: string, itemId: string) => Promise<boolean>;
+  deleteItem: DeleteItem;
 }
 
 function parseItemId(raw: string): string | null {

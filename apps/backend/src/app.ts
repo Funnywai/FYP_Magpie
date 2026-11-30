@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 
 import { requireAuth } from './auth/require-auth.js';
 import {
-  deleteItemForUser,
+  deleteItemForUserWithMedia,
   getItemDetailForUser,
   insertCaptureForUser,
   listItemsForUser,
@@ -34,7 +34,7 @@ const defaultItemsDeps: ItemsDeps = {
   requireAuth,
   listItems: listItemsForUser,
   getItemDetail: getItemDetailForUser,
-  deleteItem: deleteItemForUser,
+  deleteItem: deleteItemForUserWithMedia,
 };
 
 const defaultCaptureDeps: CaptureDeps = {

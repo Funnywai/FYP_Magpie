@@ -13,6 +13,14 @@ import {
   type TranscriptStatus,
 } from '@magpie/shared';
 
+import { withItemMediaLock } from '../capture/item-media-lock.js';
+import {
+  CaptureStorageError,
+  createCaptureMediaStorage,
+  finishCaptureItemDelete,
+  markCaptureMediaDeleting,
+  readCaptureMediaManifest,
+} from './capture-media.js';
 import { createUserClient } from './client.js';
 
 export const ITEM_COLUMNS = [
@@ -324,4 +332,58 @@ export async function deleteItemForUser(
   if (error) throwQueryError(error);
 
   return data !== null;
+}
+
+/**
+ * Delete an item that may own private capture media. Ownership is proven with
+ * the user-scoped client first, so missing and foreign ids keep the ordinary
+ * 404 semantics. A guarded item is serialized per item, marked non-signable,
+ * stripped of its exact managed keys, confirmed absent, then deleted atomically
+ * with its manifest. Storage or DB failures throw and leave the guard in place
+ * for a retry.
+ */
+export async function deleteItemForUserWithMedia(
+  accessToken: string,
+  userId: string,
+  itemId: string,
+): Promise<boolean> {
+  const db = createUserClient(accessToken);
+
+  const { data: owned, error } = await db
+    .from('saved_items')
+    .select('id')
+    .eq('id', itemId)
+    .eq('user_id', userId)
+    .maybeSingle<{ id: string }>();
+
+  if (error) throwQueryError(error);
+  if (!owned) return false;
+
+  return withItemMediaLock(itemId, async () => {
+    const target = { id: itemId, userId };
+    const manifest = await readCaptureMediaManifest(target);
+
+    if (!manifest) {
+      return deleteItemForUser(accessToken, userId, itemId);
+    }
+
+    const marked = await markCaptureMediaDeleting(target);
+    if (!marked) {
+      return deleteItemForUser(accessToken, userId, itemId);
+    }
+
+    const storage = createCaptureMediaStorage();
+    const removal = await storage.removeKeys(marked.managedKeys);
+    if (removal.kind === 'failed') throw removal.error;
+
+    const listed = await storage.listItemKeys(target);
+    if (listed.kind === 'failed') throw listed.error;
+
+    const remaining = listed.keys.filter((key) => marked.managedKeys.includes(key));
+    if (remaining.length > 0) {
+      throw new CaptureStorageError('Capture media removal could not be confirmed');
+    }
+
+    return finishCaptureItemDelete(target);
+  });
 }

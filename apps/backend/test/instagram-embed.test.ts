@@ -28,14 +28,17 @@ interface BudgetHarness {
   budget: InstagramEmbedBudget;
   events: string[];
   committed: Array<{ caption: string; mediaType: InstagramMediaType }>;
+  resolved: Array<{ postPagePending?: boolean }>;
 }
 
 function makeBudget(events: string[], initial = 0): BudgetHarness {
   let used = initial;
   const committed: Array<{ caption: string; mediaType: InstagramMediaType }> = [];
+  const resolved: Array<{ postPagePending?: boolean }> = [];
   return {
     events,
     committed,
+    resolved,
     budget: {
       get used() {
         return used;
@@ -44,8 +47,9 @@ function makeBudget(events: string[], initial = 0): BudgetHarness {
         events.push('reserve');
         used += 1;
       },
-      async resolve() {
+      async resolve(options) {
         events.push('resolve');
+        resolved.push(options ?? {});
       },
       async commit(caption, mediaType) {
         events.push(`commit:${mediaType}`);
@@ -92,7 +96,7 @@ function parser(caption: string | null, mediaType: InstagramMediaType | null = '
 }
 
 function postParser(caption: string | null, mediaType: InstagramMediaType | null = 'GraphImage') {
-  return () => ({ mediaType, caption, carousel: false });
+  return () => ({ mediaType, caption, carousel: false, videoUrl: null });
 }
 
 function postFixture(name: string): string {
@@ -119,7 +123,7 @@ describe('reservation and send ordering', () => {
       parse: parser(IMAGE_CAPTION),
     });
 
-    expect(result).toEqual({ kind: 'captured' });
+    expect(result).toEqual({ kind: 'captured', mediaType: 'GraphImage', videoUrl: null });
     expect(events).toEqual(['reserve', 'send:/reel/abc123/embed/captioned/', 'commit:GraphImage']);
     expect(committed).toEqual([{ caption: IMAGE_CAPTION, mediaType: 'GraphImage' }]);
   });
@@ -212,7 +216,7 @@ describe('reservation and send ordering', () => {
       parse: parser(null, null),
     });
 
-    expect(result).toEqual({ kind: 'captured' });
+    expect(result).toEqual({ kind: 'captured', mediaType: 'GraphVideo', videoUrl: null });
     expect(events).toEqual([
       'reserve',
       'send:/reel/abc123/embed/captioned/',
@@ -247,7 +251,7 @@ describe('reservation and send ordering', () => {
       parse: parser(null, null),
     });
 
-    expect(result).toEqual({ kind: 'captured' });
+    expect(result).toEqual({ kind: 'captured', mediaType: 'GraphVideo', videoUrl: null });
     expect(events.filter((event) => event.startsWith('send:'))).toEqual([
       'send:/reel/abc123/embed/captioned/',
       'send:/reel/abc123/',
@@ -282,7 +286,7 @@ describe('retry budget', () => {
       parse: parser(IMAGE_CAPTION),
     });
 
-    expect(result).toEqual({ kind: 'captured' });
+    expect(result).toEqual({ kind: 'captured', mediaType: 'GraphImage', videoUrl: null });
     expect(budget.used).toBe(3);
     expect(sleeps).toEqual([200, 400]);
     expect(events.filter((event) => event === 'reserve')).toHaveLength(3);
@@ -618,7 +622,7 @@ describe('redirects', () => {
       parse: parser(IMAGE_CAPTION),
     });
 
-    expect(result).toEqual({ kind: 'captured' });
+    expect(result).toEqual({ kind: 'captured', mediaType: 'GraphImage', videoUrl: null });
     expect(events.filter((event) => event.startsWith('send:'))).toEqual([
       'send:/reel/abc123/embed/captioned/',
       'send:/reels/abc123/embed/captioned/',
@@ -649,7 +653,7 @@ describe('redirects', () => {
       parse: parser(IMAGE_CAPTION),
     });
 
-    expect(result).toEqual({ kind: 'captured' });
+    expect(result).toEqual({ kind: 'captured', mediaType: 'GraphImage', videoUrl: null });
     expect(events.filter((event) => event.startsWith('send:'))).toEqual([
       'send:/reel/abc123/embed/captioned/',
       'send:/p/abc123/embed/',
@@ -878,7 +882,7 @@ describe('destination safety', () => {
       parse: parser(IMAGE_CAPTION),
     });
 
-    expect(result).toEqual({ kind: 'captured' });
+    expect(result).toEqual({ kind: 'captured', mediaType: 'GraphImage', videoUrl: null });
     expect(selected).toBe(PUBLIC_V4.address);
   });
 
@@ -1078,5 +1082,119 @@ describe('deadline and body handling', () => {
     expect(result).toEqual({ kind: 'failed', reason: 'embed_blocked' });
     expect(budget.used).toBe(1);
     expect(events.filter((event) => event.startsWith('send:'))).toHaveLength(1);
+  });
+});
+
+describe('transient media URL handoff', () => {
+  it('carries an embed-parsed video URL only after the commit acknowledges', async () => {
+    const events: string[] = [];
+    const { budget } = makeBudget(events);
+    const transport = sequenceTransport(events, [() => htmlResponse(200, '<html>ok</html>')]);
+
+    const fetchEmbed = createInstagramEmbedFetcher({
+      resolveAddresses: publicDns(),
+      transport,
+      sleep: async () => undefined,
+    });
+
+    const result = await fetchEmbed({
+      embedUrl: EMBED_URL,
+      postUrl: POST_URL,
+      shortcode: SHORTCODE,
+      budget,
+      parse: () => ({
+        mediaType: 'GraphVideo',
+        caption: 'Reel',
+        ownerUsername: null,
+        videoUrl: 'https://scontent.cdninstagram.com/v/reel.mp4?efg=signed',
+      }),
+    });
+
+    expect(result).toEqual({
+      kind: 'captured',
+      mediaType: 'GraphVideo',
+      videoUrl: 'https://scontent.cdninstagram.com/v/reel.mp4?efg=signed',
+    });
+    expect(events).toEqual(['reserve', 'send:/reel/abc123/embed/captioned/', 'commit:GraphVideo']);
+  });
+
+  it('marks the resolved embed shell as post-page pending before the fallback GET', async () => {
+    const events: string[] = [];
+    const { budget, resolved } = makeBudget(events);
+    const transport = sequenceTransport(events, [
+      () => htmlResponse(200, '<html>shell</html>'),
+      () => htmlResponse(200, postFixture('post-reel-url.html')),
+    ]);
+
+    const fetchEmbed = createInstagramEmbedFetcher({
+      resolveAddresses: publicDns(),
+      transport,
+      sleep: async () => undefined,
+    });
+
+    const result = await fetchEmbed({
+      embedUrl: EMBED_URL,
+      postUrl: POST_URL,
+      shortcode: SHORTCODE,
+      budget,
+      parse: parser(null, null),
+    });
+
+    expect(resolved).toEqual([{ postPagePending: true }]);
+    expect(result).toEqual({
+      kind: 'captured',
+      mediaType: 'GraphVideo',
+      videoUrl: 'https://scontent.cdninstagram.com/v/root.mp4?efg=signed%2Bvalue&oh=01',
+    });
+  });
+
+  it('resumes directly in canonical post mode without sending the embed again', async () => {
+    const events: string[] = [];
+    const { budget } = makeBudget(events, 1);
+    const transport = sequenceTransport(events, [
+      () => htmlResponse(200, postFixture('post-reel.html')),
+    ]);
+
+    const fetchEmbed = createInstagramEmbedFetcher({
+      resolveAddresses: publicDns(),
+      transport,
+      sleep: async () => undefined,
+    });
+
+    const result = await fetchEmbed({
+      embedUrl: EMBED_URL,
+      postUrl: POST_URL,
+      shortcode: SHORTCODE,
+      budget,
+      parse: parser(null, null),
+      startMode: 'post',
+    });
+
+    expect(result.kind).toBe('captured');
+    expect(events).toEqual(['reserve', 'send:/reel/abc123/', 'commit:GraphVideo']);
+  });
+
+  it('does not send a resumed post-page request when the budget is already exhausted', async () => {
+    const events: string[] = [];
+    const { budget } = makeBudget(events, 3);
+    const transport = sequenceTransport(events, []);
+
+    const fetchEmbed = createInstagramEmbedFetcher({
+      resolveAddresses: publicDns(),
+      transport,
+      sleep: async () => undefined,
+    });
+
+    const result = await fetchEmbed({
+      embedUrl: EMBED_URL,
+      postUrl: POST_URL,
+      shortcode: SHORTCODE,
+      budget,
+      parse: parser(null, null),
+      startMode: 'post',
+    });
+
+    expect(result).toEqual({ kind: 'failed', reason: 'embed_budget_exhausted' });
+    expect(events).toEqual([]);
   });
 });

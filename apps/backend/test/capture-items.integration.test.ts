@@ -11,6 +11,9 @@
  */
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { lstat } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 
 import { serve, type ServerType } from '@hono/node-server';
@@ -22,6 +25,7 @@ import { createApp } from '../src/app.js';
 import { createRequireAuth } from '../src/auth/require-auth.js';
 import { InvalidTokenError } from '../src/auth/verify.js';
 import { createInstagramRunCapture } from '../src/capture/instagram.js';
+import type { InstagramMediaRunner } from '../src/capture/instagram-media.js';
 import type { PinnedTransport, PinnedTransportResponse } from '../src/capture/instagram-embed.js';
 import {
   createCaptureWorker,
@@ -35,6 +39,7 @@ import { createSupabaseCaptureStore } from '../src/db/capture.js';
 import { createServiceClient, createUserClient } from '../src/db/client.js';
 import {
   deleteItemForUser,
+  deleteItemForUserWithMedia,
   getItemDetailForUser,
   insertCaptureForUser,
   listItemsForUser,
@@ -63,6 +68,7 @@ interface Account {
 interface ItemRow {
   id: string;
   user_id: string;
+  caption: string | null;
   status: string;
   status_reason: string | null;
   transcript_status: TranscriptStatus;
@@ -239,7 +245,7 @@ async function createAccount(label: string): Promise<Account> {
 async function readItem(id: string): Promise<ItemRow> {
   const { data, error } = await service
     .from('saved_items')
-    .select('id,user_id,status,status_reason,transcript_status,capture_state')
+    .select('id,user_id,caption,status,status_reason,transcript_status,capture_state')
     .eq('id', id)
     .maybeSingle<ItemRow>();
 
@@ -459,17 +465,6 @@ async function seedFixtures(): Promise<void> {
   await seedControlItem(second.id, false, controlId);
 }
 
-async function bestEffort(operation: () => PromiseLike<unknown>): Promise<void> {
-  try {
-    await operation();
-  } catch (error) {
-    console.warn(
-      '[integration] teardown step failed:',
-      error instanceof Error ? error.message : 'unknown',
-    );
-  }
-}
-
 const describeDb = describe.runIf(dbTestEnabled);
 
 if (liveTestEnabled && !dbTestEnabled) {
@@ -493,6 +488,7 @@ function fakeEmbedRunner(transport: PinnedTransport): RunCapture {
     resolveAddresses: async () => [{ address: '93.184.216.34', family: 4 }],
     transport,
     sleep: async () => undefined,
+    mediaPolicy: 'never',
   });
 }
 
@@ -601,13 +597,25 @@ describeDb('capture items against real Supabase', () => {
       await new Promise<void>((resolve) => closing.close(() => resolve()));
       server = undefined;
     }
-    if (service) {
-      await bestEffort(() => service.from('saved_items').delete().eq('id', fixtureId));
-      await bestEffort(() => service.from('saved_items').delete().eq('id', controlId));
-      for (const account of [owner, second]) {
-        if (account) await bestEffort(() => service.auth.admin.deleteUser(account.id));
-      }
+    if (!service) return;
+
+    const failures: string[] = [];
+    try {
+      await deleteItemForUserWithMedia(owner.token, owner.id, fixtureId);
+    } catch (error) {
+      failures.push(`fixture item cleanup: ${error instanceof Error ? error.message : 'unknown'}`);
     }
+    try {
+      await deleteItemForUserWithMedia(second.token, second.id, controlId);
+    } catch (error) {
+      failures.push(`control item cleanup: ${error instanceof Error ? error.message : 'unknown'}`);
+    }
+    for (const account of [owner, second]) {
+      if (!account) continue;
+      const { error } = await service.auth.admin.deleteUser(account.id);
+      if (error) failures.push(`account ${account.email} cleanup: ${error.message}`);
+    }
+    if (failures.length > 0) throw new Error(failures.join('\n'));
   });
 
   beforeEach(async () => {
@@ -619,10 +627,56 @@ describeDb('capture items against real Supabase', () => {
   });
 
   afterEach(async () => {
+    const failures: string[] = [];
+
     for (const id of testItemIds) {
-      await bestEffort(() => service.from('saved_items').delete().eq('id', id));
+      try {
+        await deleteItemForUserWithMedia(owner.token, owner.id, id);
+        await deleteItemForUserWithMedia(second.token, second.id, id);
+
+        const { data, error } = await service
+          .from('saved_items')
+          .select('id')
+          .eq('id', id)
+          .maybeSingle<{ id: string }>();
+        if (error) throw new Error(error.message);
+        if (data) throw new Error(`saved_items row ${id} remained`);
+
+        const manifest = await service
+          .from('capture_media_manifest')
+          .select('item_id')
+          .eq('item_id', id)
+          .maybeSingle<{ item_id: string }>();
+        if (manifest.error) throw new Error(manifest.error.message);
+        if (manifest.data) throw new Error(`capture_media_manifest row ${id} remained`);
+
+        for (const userId of [owner.id, second.id]) {
+          const { data: objects, error: listError } = await service.storage
+            .from('capture-media')
+            .list(`${userId}/${id}`);
+          if (listError) throw new Error(listError.message);
+          if ((objects ?? []).length > 0) {
+            throw new Error(
+              `capture-media objects remained for ${userId}/${id}: ${(objects ?? [])
+                .map((object) => object.name)
+                .join(',')}`,
+            );
+          }
+        }
+
+        try {
+          await lstat(path.join(os.tmpdir(), 'magpie', id));
+          throw new Error(`temp attempt ${id} remained`);
+        } catch (error) {
+          if ((error as { code?: string }).code !== 'ENOENT') throw error;
+        }
+      } catch (error) {
+        failures.push(`cleanup ${id}: ${error instanceof Error ? error.message : 'unknown'}`);
+      }
     }
+
     testItemIds = [];
+    if (failures.length > 0) throw new Error(failures.join('\n'));
   });
 
   describe('durable queue handoff', () => {
@@ -710,6 +764,83 @@ describeDb('capture items against real Supabase', () => {
         stopTestWorker(worker);
         queueTarget = null;
         insertImpl = insertCaptureForUser;
+      }
+    });
+  });
+
+  describe('Part 4 media handoff', () => {
+    it('returns 202 and persists caption plus marker before the media runner starts', async () => {
+      let mediaRuns = 0;
+      let observed: ItemRow | null = null;
+
+      const runMedia: InstagramMediaRunner = async ({ item }) => {
+        mediaRuns += 1;
+        observed = await readItem(item.id);
+        return {
+          kind: 'needs_media',
+          failureReason: 'media_unavailable',
+          statusReason: 'The reel video was unavailable.',
+        };
+      };
+
+      const worker = createTestWorker(
+        createInstagramRunCapture({
+          mediaPolicy: 'video_first',
+          parse: () => ({
+            mediaType: 'GraphVideo',
+            caption: 'Part 4 integration caption',
+            ownerUsername: null,
+            videoUrl: 'https://scontent.cdninstagram.com/v/reel.mp4?efg=signed',
+          }),
+          resolveAddresses: async () => [{ address: '93.184.216.34', family: 4 }],
+          transport: async () => embedResponse(200, '<html>ok</html>'),
+          sleep: async () => undefined,
+          runMedia,
+        }),
+      );
+      queueTarget = worker;
+
+      try {
+        const response = await api('/api/capture', owner.token, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url: `https://www.instagram.com/reel/part4-${randomUUID()}`,
+          }),
+        });
+        expect(response.status).toBe(202);
+        const body = (await response.json()) as { itemId: string; status: string };
+        expect(body.status).toBe('queued');
+        trackItem(body.itemId);
+
+        await worker.drain();
+
+        expect(mediaRuns).toBe(1);
+        expect(observed).not.toBeNull();
+        expect(observed).toMatchObject({
+          status: 'processing',
+          caption: 'Part 4 integration caption',
+          transcript_status: 'pending',
+          capture_state: {
+            completedSteps: ['caption'],
+            failureReason: null,
+            embedRequestsUsed: 1,
+            igTransientVideo: true,
+          },
+        });
+
+        const row = await readItem(body.itemId);
+        expect(row.status).toBe('needs_media');
+        expect(row.caption).toBe('Part 4 integration caption');
+        expect(row.transcript_status).toBe('pending');
+        expect(row.capture_state).toEqual({
+          completedSteps: ['caption'],
+          failureReason: 'media_unavailable',
+          embedRequestsUsed: 1,
+        });
+      } finally {
+        stopTestWorker(worker);
+        queueTarget = null;
       }
     });
   });
@@ -894,6 +1025,7 @@ describeDb('capture items against real Supabase', () => {
       const paths: string[] = [];
       const worker = createTestWorker(
         createInstagramRunCapture({
+          mediaPolicy: 'never',
           resolveAddresses: async () => [{ address: '93.184.216.34', family: 4 }],
           transport: async (request) => {
             paths.push(request.path);
@@ -940,7 +1072,7 @@ describeDb('capture items against real Supabase', () => {
           owner.id,
           requiredLiveEnv('MAGPIE_IG_IMAGE_URL'),
         );
-        const worker = createTestWorker(createInstagramRunCapture());
+        const worker = createTestWorker(createInstagramRunCapture({ mediaPolicy: 'never' }));
 
         try {
           await worker.drain();
@@ -968,7 +1100,7 @@ describeDb('capture items against real Supabase', () => {
           owner.id,
           requiredLiveEnv('MAGPIE_IG_VIDEO_URL'),
         );
-        const worker = createTestWorker(createInstagramRunCapture());
+        const worker = createTestWorker(createInstagramRunCapture({ mediaPolicy: 'never' }));
 
         try {
           await worker.drain();
@@ -996,7 +1128,7 @@ describeDb('capture items against real Supabase', () => {
           owner.id,
           requiredLiveEnv('MAGPIE_IG_FALLBACK_REEL_URL'),
         );
-        const worker = createTestWorker(createInstagramRunCapture());
+        const worker = createTestWorker(createInstagramRunCapture({ mediaPolicy: 'never' }));
 
         try {
           await worker.drain();
@@ -1024,7 +1156,7 @@ describeDb('capture items against real Supabase', () => {
           owner.id,
           requiredLiveEnv('MAGPIE_IG_CAROUSEL_URL'),
         );
-        const worker = createTestWorker(createInstagramRunCapture());
+        const worker = createTestWorker(createInstagramRunCapture({ mediaPolicy: 'never' }));
 
         try {
           await worker.drain();
@@ -1050,7 +1182,7 @@ describeDb('capture items against real Supabase', () => {
           owner.id,
           requiredLiveEnv('MAGPIE_IG_FAILURE_URL'),
         );
-        const worker = createTestWorker(createInstagramRunCapture());
+        const worker = createTestWorker(createInstagramRunCapture({ mediaPolicy: 'never' }));
 
         try {
           await worker.drain();
@@ -1080,25 +1212,30 @@ describeDb('capture items against real Supabase', () => {
   });
 
   describe('terminal persistence', () => {
-    it.each(doneCases)('persists done for $mode', async ({ mode, steps, transcriptStatus }) => {
-      const itemId = await seedQueuedItem(owner.id);
-      const worker = createTestWorker(async (_item, checkpoint) => {
-        await checkpoint({ completedSteps: steps, transcriptStatus });
-        return { kind: 'done', mode };
-      });
+    const captionDoneCases = doneCases.filter(({ mode }) => mode.startsWith('caption_only_'));
 
-      try {
-        await worker.drain();
-      } finally {
-        stopTestWorker(worker);
-      }
+    it.each(captionDoneCases)(
+      'persists done for $mode',
+      async ({ mode, steps, transcriptStatus }) => {
+        const itemId = await seedQueuedItem(owner.id);
+        const worker = createTestWorker(async (_item, checkpoint) => {
+          await checkpoint({ completedSteps: steps, transcriptStatus });
+          return { kind: 'done', mode };
+        });
 
-      const row = await readItem(itemId);
-      expect(row.status).toBe('done');
-      expect(row.status_reason).toBeNull();
-      expect(row.transcript_status).toBe(transcriptStatus);
-      expect(row.capture_state).toEqual({ completedSteps: steps, failureReason: null });
-    });
+        try {
+          await worker.drain();
+        } finally {
+          stopTestWorker(worker);
+        }
+
+        const row = await readItem(itemId);
+        expect(row.status).toBe('done');
+        expect(row.status_reason).toBeNull();
+        expect(row.transcript_status).toBe(transcriptStatus);
+        expect(row.capture_state).toEqual({ completedSteps: steps, failureReason: null });
+      },
+    );
 
     it('persists needs_media with both capture_state keys', async () => {
       const itemId = await seedQueuedItem(owner.id);

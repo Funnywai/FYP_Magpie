@@ -96,6 +96,8 @@ export const captureStateSchema = z.object({
   // states without the field must keep parsing unchanged.
   embedRequestsUsed: z.number().int().min(0).max(3).optional(),
   embedAttemptUnresolved: z.boolean().optional(),
+  embedPostPagePending: z.boolean().optional(),
+  igTransientVideo: z.boolean().optional(),
 });
 
 /** Supabase returns ISO 8601 timestamps with a `+00:00` offset and microseconds. */

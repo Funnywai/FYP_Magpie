@@ -13,6 +13,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createInstagramRunCapture } from '../src/capture/instagram.js';
+import type { InstagramMediaRunner } from '../src/capture/instagram-media.js';
 import type {
   InstagramEmbedDeps,
   PinnedTransport,
@@ -239,6 +240,10 @@ class FakeStore implements CaptureStore {
     if (used !== undefined) state.embedRequestsUsed = used;
     const unresolved = progress.embedAttemptUnresolved ?? previous.embedAttemptUnresolved;
     if (unresolved !== undefined) state.embedAttemptUnresolved = unresolved;
+    const postPending = progress.embedPostPagePending ?? previous.embedPostPagePending;
+    if (postPending !== undefined) state.embedPostPagePending = postPending;
+    const transientVideo = progress.igTransientVideo ?? previous.igTransientVideo;
+    if (transientVideo !== undefined) state.igTransientVideo = transientVideo;
     existing.captureState = state;
     existing.transcriptStatus = progress.transcriptStatus;
     if (progress.title !== undefined) existing.title = progress.title;
@@ -314,7 +319,49 @@ function doneRunner(
   steps: CaptureStep[],
   transcriptStatus: TranscriptStatus,
 ): RunCapture {
+  const ocrRows = [
+    {
+      assetType: 'thumbnail' as const,
+      storagePath: 'user-1/a/thumbnail.jpg',
+      timestampSeconds: null,
+      ocrText: null,
+    },
+  ];
+
   return async (_item, checkpoint) => {
+    if (steps.includes('transcript')) {
+      await checkpoint({
+        completedSteps: ['caption'],
+        transcriptStatus: 'pending',
+        igTransientVideo: true,
+      });
+      await checkpoint({
+        completedSteps: ['caption', 'transcript'],
+        transcriptStatus: 'processed',
+        stage: { stage: 'transcript', rows: [] },
+      });
+      await checkpoint({
+        completedSteps: steps,
+        transcriptStatus,
+        stage: { stage: 'ocr', rows: ocrRows },
+      });
+      return { kind: 'done', mode };
+    }
+
+    if (steps.includes('ocr')) {
+      await checkpoint({
+        completedSteps: ['caption'],
+        transcriptStatus: 'pending',
+        igTransientVideo: true,
+      });
+      await checkpoint({
+        completedSteps: steps,
+        transcriptStatus,
+        stage: { stage: 'ocr', rows: ocrRows },
+      });
+      return { kind: 'done', mode };
+    }
+
     await checkpoint({ completedSteps: steps, transcriptStatus });
     return { kind: 'done', mode };
   };
@@ -363,6 +410,7 @@ function instagramRunner(
     transport,
     sleep: async () => undefined,
     parsePost,
+    mediaPolicy: 'never',
   });
 }
 
@@ -434,7 +482,12 @@ describe('Instagram caption runner', () => {
           embedResponse(200, embedHtml(null, null)),
           embedResponse(200, '<html>post</html>'),
         ]),
-        () => ({ caption: 'Fallback caption', mediaType: 'GraphVideo', carousel: false }),
+        () => ({
+          caption: 'Fallback caption',
+          mediaType: 'GraphVideo',
+          carousel: false,
+          videoUrl: null,
+        }),
       ),
     );
 
@@ -452,6 +505,78 @@ describe('Instagram caption runner', () => {
     });
   });
 
+  it('resumes a durably resolved embed shell directly in post mode', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        captureState: {
+          completedSteps: [],
+          failureReason: null,
+          embedRequestsUsed: 1,
+          embedPostPagePending: true,
+        },
+      }),
+    );
+    const paths: string[] = [];
+    const transport: PinnedTransport = async (request) => {
+      paths.push(request.path);
+      return embedResponse(200, '<html>post</html>');
+    };
+    const worker = makeWorker(
+      instagramRunner(transport, () => ({
+        caption: 'Resumed caption',
+        mediaType: 'GraphVideo',
+        carousel: false,
+        videoUrl: 'https://scontent.cdninstagram.com/v/resumed.mp4?efg=signed',
+      })),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(paths).toEqual(['/reel/abc123/']);
+    expect(row.status).toBe('done');
+    expect(row.caption).toBe('Resumed caption');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed: 2,
+    });
+  });
+
+  it('fails closed when a post-page request was sent but never resolved', async () => {
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        captureState: {
+          completedSteps: [],
+          failureReason: null,
+          embedRequestsUsed: 2,
+          embedAttemptUnresolved: true,
+          embedPostPagePending: true,
+        },
+      }),
+    );
+    let sends = 0;
+    const worker = makeWorker(
+      instagramRunner(async () => {
+        sends += 1;
+        return embedResponse(200, '<html>post</html>');
+      }),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(sends).toBe(0);
+    expect(row.status).toBe('failed');
+    expect(row.captureState).toMatchObject({ failureReason: 'embed_interrupted' });
+  });
+
   it('maps a post-page carousel to a readable unsupported_media_type failure', async () => {
     store.seed(makeRow({ id: 'a' }));
     const worker = makeWorker(
@@ -460,7 +585,7 @@ describe('Instagram caption runner', () => {
           embedResponse(200, embedHtml(null, null)),
           embedResponse(200, '<html>post</html>'),
         ]),
-        () => ({ caption: 'Carousel caption', mediaType: null, carousel: true }),
+        () => ({ caption: 'Carousel caption', mediaType: null, carousel: true, videoUrl: null }),
       ),
     );
 
@@ -629,6 +754,7 @@ describe('Instagram caption runner', () => {
     let sends = 0;
     let lookups = 0;
     const runner = createInstagramRunCapture({
+      mediaPolicy: 'never',
       resolveAddresses: async () => {
         lookups += 1;
         return [{ address: '93.184.216.34', family: 4 }];
@@ -676,6 +802,7 @@ describe('Instagram caption runner', () => {
     let sends = 0;
     let lookups = 0;
     const runner = createInstagramRunCapture({
+      mediaPolicy: 'never',
       resolveAddresses: async () => {
         lookups += 1;
         return [{ address: '93.184.216.34', family: 4 }];
@@ -807,6 +934,7 @@ describe('Instagram caption runner', () => {
     let replacementLookups = 0;
     const replacement = makeWorker(
       createInstagramRunCapture({
+        mediaPolicy: 'never',
         resolveAddresses: async () => {
           replacementLookups += 1;
           return [{ address: '93.184.216.34', family: 4 }];
@@ -873,7 +1001,12 @@ describe('partial progress on restart', () => {
       makeRow({
         id: 'a',
         status: 'processing',
-        captureState: { completedSteps: ['caption'], failureReason: null },
+        transcriptStatus: 'processed',
+        captureState: {
+          completedSteps: ['caption', 'transcript'],
+          failureReason: null,
+          igTransientVideo: true,
+        },
       }),
     );
 
@@ -883,6 +1016,17 @@ describe('partial progress on restart', () => {
       await checkpoint({
         completedSteps: ['caption', 'transcript', 'ocr'],
         transcriptStatus: 'processed',
+        stage: {
+          stage: 'ocr',
+          rows: [
+            {
+              assetType: 'thumbnail',
+              storagePath: 'user-1/a/thumbnail.jpg',
+              timestampSeconds: null,
+              ocrText: null,
+            },
+          ],
+        },
       });
       return { kind: 'done', mode: 'media_with_audio' };
     };
@@ -891,7 +1035,7 @@ describe('partial progress on restart', () => {
     worker.wake();
     await worker.drain();
 
-    expect(seenSteps).toEqual(['caption']);
+    expect(seenSteps).toEqual(['caption', 'transcript']);
     expect(store.refreshCalls).toBe(1);
     const row = store.row('a');
     expect(row.status).toBe('done');
@@ -1116,7 +1260,11 @@ describe('needs_media and failed terminals', () => {
     store.seed(makeRow({ id: 'a' }));
 
     const runner: RunCapture = async (_item, checkpoint) => {
-      await checkpoint({ completedSteps: ['caption'], transcriptStatus: 'pending' });
+      await checkpoint({
+        completedSteps: ['caption'],
+        transcriptStatus: 'pending',
+        igTransientVideo: true,
+      });
       return {
         kind: 'needs_media',
         failureReason: 'media_unavailable',
@@ -1182,9 +1330,20 @@ describe('needs_media and failed terminals', () => {
 
 describe('invalid done completion', () => {
   it('rejects done when the caption step is missing', async () => {
-    store.seed(makeRow({ id: 'a' }));
+    store.seed(
+      makeRow({
+        id: 'a',
+        status: 'processing',
+        transcriptStatus: 'processed',
+        captureState: {
+          completedSteps: ['transcript', 'ocr'],
+          failureReason: null,
+          igTransientVideo: true,
+        },
+      }),
+    );
 
-    const worker = makeWorker(doneRunner('media_with_audio', ['transcript', 'ocr'], 'processed'));
+    const worker = makeWorker(async () => ({ kind: 'done', mode: 'media_with_audio' }));
     worker.wake();
     await worker.drain();
 
@@ -1694,5 +1853,334 @@ describe('stop', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('Part 4 Instagram media policy handoff', () => {
+  const VIDEO_URL = 'https://scontent.cdninstagram.com/v/reel.mp4?efg=signed';
+
+  function videoParser(
+    videoUrl: string | null,
+    mediaType: 'GraphVideo' | 'GraphImage' = 'GraphVideo',
+  ) {
+    return () => ({
+      mediaType,
+      caption: mediaType === 'GraphVideo' ? 'A reel caption' : 'An image caption',
+      ownerUsername: null,
+      videoUrl,
+    });
+  }
+
+  const ocrRows = [
+    {
+      assetType: 'thumbnail' as const,
+      storagePath: 'user-1/a/thumbnail.jpg',
+      timestampSeconds: null,
+      ocrText: null,
+    },
+  ];
+
+  const completeMedia: InstagramMediaRunner = async ({ checkpoint }) => {
+    await checkpoint({
+      completedSteps: ['caption', 'transcript'],
+      transcriptStatus: 'processed',
+      stage: { stage: 'transcript', rows: [] },
+    });
+    await checkpoint({
+      completedSteps: ['caption', 'transcript', 'ocr'],
+      transcriptStatus: 'processed',
+      stage: { stage: 'ocr', rows: ocrRows },
+    });
+    return { kind: 'done', mode: 'media_with_audio' };
+  };
+
+  function runnerWithMedia(options: {
+    videoUrl?: string | null;
+    mediaType?: 'GraphVideo' | 'GraphImage';
+    policy?: 'video_first' | 'never';
+    runMedia?: InstagramMediaRunner;
+    reconcilePartial?: (item: SavedItem) => Promise<void>;
+  }): RunCapture {
+    return createInstagramRunCapture({
+      mediaPolicy: options.policy ?? 'video_first',
+      parse: videoParser(
+        options.videoUrl === undefined ? VIDEO_URL : options.videoUrl,
+        options.mediaType,
+      ),
+      resolveAddresses: async () => [{ address: '93.184.216.34', family: 4 }],
+      transport: async () => embedResponse(200, embedHtml('GraphVideo', 'A reel caption')),
+      sleep: async () => undefined,
+      ...(options.runMedia === undefined ? {} : { runMedia: options.runMedia }),
+      ...(options.reconcilePartial === undefined
+        ? {}
+        : { reconcilePartial: options.reconcilePartial }),
+    });
+  }
+
+  it('hands the validated URL to the media runner only after the caption checkpoint', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    const seen: Array<{ url: string; caption: string | null; steps: string[]; marker: boolean }> =
+      [];
+    const events: string[] = [];
+
+    const runMedia: InstagramMediaRunner = async ({ item, videoUrl, checkpoint }) => {
+      events.push('media-run');
+      seen.push({
+        url: videoUrl,
+        caption: item.caption,
+        steps: item.captureState?.completedSteps ?? [],
+        marker: item.captureState?.igTransientVideo === true,
+      });
+      return completeMedia({ item, videoUrl, checkpoint });
+    };
+
+    const worker = makeWorker(runnerWithMedia({ runMedia }));
+    store.beforeCheckpoint = () => events.push('checkpoint');
+    worker.wake();
+    await worker.drain();
+
+    expect(seen).toEqual([
+      {
+        url: VIDEO_URL,
+        caption: 'A reel caption',
+        steps: ['caption'],
+        marker: true,
+      },
+    ]);
+    expect(events.indexOf('checkpoint')).toBeLessThan(events.indexOf('media-run'));
+
+    const row = store.row('a');
+    expect(row.status).toBe('done');
+    expect(row.transcriptStatus).toBe('processed');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption', 'transcript', 'ocr'],
+      failureReason: null,
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('keeps the caption and reports media_url_missing when the reel has no URL', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    let mediaRuns = 0;
+    const worker = makeWorker(
+      runnerWithMedia({
+        videoUrl: null,
+        runMedia: async () => {
+          mediaRuns += 1;
+          return { kind: 'done', mode: 'media_with_audio' };
+        },
+      }),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(mediaRuns).toBe(0);
+    expect(row.status).toBe('needs_media');
+    expect(row.statusReason).toContain('did not expose a downloadable video');
+    expect(row.caption).toBe('A reel caption');
+    expect(row.transcriptStatus).toBe('pending');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: 'media_url_missing',
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('never performs any media I/O under the never policy', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    let mediaRuns = 0;
+    let reconciles = 0;
+    const worker = makeWorker(
+      runnerWithMedia({
+        policy: 'never',
+        runMedia: async () => {
+          mediaRuns += 1;
+          return { kind: 'done', mode: 'media_with_audio' };
+        },
+        reconcilePartial: async () => {
+          reconciles += 1;
+        },
+      }),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(mediaRuns).toBe(0);
+    expect(reconciles).toBe(0);
+    expect(row.status).toBe('done');
+    expect(row.transcriptStatus).toBe('skipped');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it('keeps GraphImage caption-only under video_first', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    let mediaRuns = 0;
+    const worker = makeWorker(
+      runnerWithMedia({
+        mediaType: 'GraphImage',
+        runMedia: async () => {
+          mediaRuns += 1;
+          return { kind: 'done', mode: 'media_with_audio' };
+        },
+      }),
+    );
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(mediaRuns).toBe(0);
+    expect(row.status).toBe('done');
+    expect(row.transcriptStatus).toBe('not_applicable');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption'],
+      failureReason: null,
+      embedRequestsUsed: 1,
+    });
+  });
+
+  it.each([
+    {
+      status: 'processed' as const,
+      steps: ['caption', 'transcript', 'ocr'] as CaptureStep[],
+      mode: 'media_with_audio' as const,
+    },
+    {
+      status: 'not_applicable' as const,
+      steps: ['caption', 'ocr'] as CaptureStep[],
+      mode: 'media_without_audio' as const,
+    },
+  ])('returns $mode from a completed media checkpoint with zero fetches', async (testCase) => {
+    const item = savedItem({
+      caption: 'Saved caption',
+      transcriptStatus: testCase.status,
+      captureState: { completedSteps: testCase.steps, failureReason: null },
+    });
+    let sends = 0;
+    let mediaRuns = 0;
+    const runner = createInstagramRunCapture({
+      mediaPolicy: 'video_first',
+      resolveAddresses: async () => {
+        sends += 1;
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      transport: async () => {
+        sends += 1;
+        return embedResponse(200, embedHtml('GraphVideo', 'never'));
+      },
+      runMedia: async () => {
+        mediaRuns += 1;
+        return { kind: 'done', mode: testCase.mode };
+      },
+    });
+
+    const outcome = await runner(item, async () => {
+      throw new Error('completed media must not checkpoint');
+    });
+
+    expect(outcome).toEqual({ kind: 'done', mode: testCase.mode });
+    expect(sends).toBe(0);
+    expect(mediaRuns).toBe(0);
+  });
+
+  it('reconciles and reports media_interrupted for a media-marked partial checkpoint', async () => {
+    const item = savedItem({
+      caption: 'Saved caption',
+      transcriptStatus: 'pending',
+      captureState: {
+        completedSteps: ['caption'],
+        failureReason: null,
+        igTransientVideo: true,
+      },
+    });
+    let sends = 0;
+    const reconciled: string[] = [];
+    const runner = createInstagramRunCapture({
+      mediaPolicy: 'video_first',
+      resolveAddresses: async () => {
+        sends += 1;
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      transport: async () => {
+        sends += 1;
+        return embedResponse(200, embedHtml('GraphVideo', 'never'));
+      },
+      reconcilePartial: async (partial) => {
+        reconciled.push(partial.id);
+      },
+    });
+
+    const outcome = await runner(item, async () => {
+      throw new Error('interrupted media must not checkpoint');
+    });
+
+    expect(outcome.kind).toBe('needs_media');
+    if (outcome.kind === 'needs_media') expect(outcome.failureReason).toBe('media_interrupted');
+    expect(reconciled).toEqual([item.id]);
+    expect(sends).toBe(0);
+  });
+
+  it('preserves a legacy caption-only video checkpoint under video_first', async () => {
+    const item = savedItem({
+      caption: 'Legacy caption',
+      transcriptStatus: 'skipped',
+      captureState: { completedSteps: ['caption'], failureReason: null },
+    });
+    let sends = 0;
+    const runner = createInstagramRunCapture({
+      mediaPolicy: 'video_first',
+      resolveAddresses: async () => {
+        sends += 1;
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+      transport: async () => {
+        sends += 1;
+        return embedResponse(200, embedHtml('GraphVideo', 'never'));
+      },
+    });
+
+    const outcome = await runner(item, async () => {
+      throw new Error('legacy caption must not checkpoint');
+    });
+
+    expect(outcome).toEqual({ kind: 'done', mode: 'caption_only_video' });
+    expect(sends).toBe(0);
+  });
+
+  it('retains a committed transcript when the media stage fails later', async () => {
+    store.seed(makeRow({ id: 'a' }));
+    const runMedia: InstagramMediaRunner = async ({ checkpoint }) => {
+      await checkpoint({
+        completedSteps: ['caption', 'transcript'],
+        transcriptStatus: 'processed',
+        stage: { stage: 'transcript', rows: [] },
+      });
+      return {
+        kind: 'needs_media',
+        failureReason: 'ocr_failed',
+        statusReason: 'Magpie saved the caption and transcript but could not read on-screen text.',
+      };
+    };
+    const worker = makeWorker(runnerWithMedia({ runMedia }));
+
+    worker.wake();
+    await worker.drain();
+
+    const row = store.row('a');
+    expect(row.status).toBe('needs_media');
+    expect(row.transcriptStatus).toBe('processed');
+    expect(row.captureState).toEqual({
+      completedSteps: ['caption', 'transcript'],
+      failureReason: 'ocr_failed',
+      embedRequestsUsed: 1,
+    });
   });
 });

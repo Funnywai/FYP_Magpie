@@ -2,17 +2,55 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SavedItem } from '@magpie/shared';
 
-const { createUserClientMock } = vi.hoisted(() => ({ createUserClientMock: vi.fn() }));
+const { createUserClientMock, captureMediaMock } = vi.hoisted(() => ({
+  createUserClientMock: vi.fn(),
+  captureMediaMock: {
+    readCaptureMediaManifest: vi.fn(),
+    markCaptureMediaDeleting: vi.fn(),
+    finishCaptureItemDelete: vi.fn(),
+    createCaptureMediaStorage: vi.fn(),
+  },
+}));
 
-vi.mock('../src/db/client.js', () => ({ createUserClient: createUserClientMock }));
+vi.mock('../src/db/client.js', () => ({
+  createUserClient: createUserClientMock,
+  createServiceClient: vi.fn(),
+}));
 
-const { deleteItemForUser, getItemDetailForUser, listItemsForUser } =
+vi.mock('../src/db/capture-media.js', async () => {
+  const { CaptureStorageError } = await import('../src/capture/worker.js');
+  return { ...captureMediaMock, CaptureStorageError };
+});
+
+const { deleteItemForUser, deleteItemForUserWithMedia, getItemDetailForUser, listItemsForUser } =
   await import('../src/db/items.js');
+
+const { withItemMediaLock } = await import('../src/capture/item-media-lock.js');
+const { CaptureStorageError } = await import('../src/capture/worker.js');
 
 const TOKEN = 'token-1';
 const ITEM_ID = '550e8400-e29b-41d4-a716-446655440000';
+const OTHER_ITEM_ID = '550e8400-e29b-41d4-a716-446655440001';
 const USER_ID = '123e4567-e89b-42d3-a456-426614174000';
 const TS = '2026-11-22T10:00:00.000+00:00';
+
+interface ManifestFixture {
+  itemId: string;
+  userId: string;
+  managedKeys: string[];
+  state: 'reserved' | 'committed' | 'deleting';
+  createdAt: string;
+  updatedAt: string;
+}
+
+const MANIFEST: ManifestFixture = {
+  itemId: ITEM_ID,
+  userId: USER_ID,
+  managedKeys: [`${USER_ID}/${ITEM_ID}/thumbnail.jpg`, `${USER_ID}/${ITEM_ID}/frame-00.jpg`],
+  state: 'committed',
+  createdAt: TS,
+  updatedAt: TS,
+};
 
 const ITEM_COLUMNS =
   'id,user_id,source_url,source_platform,content_type,title,caption,highlights,labels,status,transcript_status,created_at,updated_at,status_reason,capture_state';
@@ -242,9 +280,39 @@ function firstOps(table: string): QueryOp[] {
   return opsFor(table)[0] ?? [];
 }
 
+type StorageMock = {
+  uploadJpeg: ReturnType<typeof vi.fn>;
+  removeKeys: ReturnType<typeof vi.fn>;
+  listItemKeys: ReturnType<typeof vi.fn>;
+};
+
+let mediaStorage: StorageMock;
+
+function useMediaStorage(overrides: Partial<StorageMock> = {}) {
+  mediaStorage = {
+    uploadJpeg: vi.fn(),
+    removeKeys: vi.fn().mockResolvedValue({ kind: 'ok' }),
+    listItemKeys: vi.fn().mockResolvedValue({ kind: 'ok', keys: [] }),
+    ...overrides,
+  };
+  captureMediaMock.createCaptureMediaStorage.mockReturnValue(mediaStorage);
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   useFake({});
+  captureMediaMock.readCaptureMediaManifest.mockResolvedValue(null);
+  captureMediaMock.markCaptureMediaDeleting.mockResolvedValue(null);
+  captureMediaMock.finishCaptureItemDelete.mockResolvedValue(false);
+  useMediaStorage();
 });
 
 describe('listItemsForUser', () => {
@@ -554,5 +622,203 @@ describe('deleteItemForUser', () => {
       code: '42501',
       message: 'permission denied',
     });
+  });
+});
+
+describe('deleteItemForUserWithMedia', () => {
+  it('returns false without touching media when the owner pre-read finds nothing', async () => {
+    useFake({ saved_items: [{ data: null, error: null }] });
+
+    await expect(deleteItemForUserWithMedia(TOKEN, USER_ID, ITEM_ID)).resolves.toBe(false);
+
+    expect(captureMediaMock.readCaptureMediaManifest).not.toHaveBeenCalled();
+    expect(mediaStorage.removeKeys).not.toHaveBeenCalled();
+  });
+
+  it('uses the ordinary owner delete when the item has no media guard', async () => {
+    useFake({
+      saved_items: [
+        { data: { id: ITEM_ID }, error: null },
+        { data: { id: ITEM_ID }, error: null },
+      ],
+    });
+
+    await expect(deleteItemForUserWithMedia(TOKEN, USER_ID, ITEM_ID)).resolves.toBe(true);
+
+    expect(captureMediaMock.readCaptureMediaManifest).toHaveBeenCalledWith({
+      id: ITEM_ID,
+      userId: USER_ID,
+    });
+    expect(opsFor('saved_items')[1]).toContainEqual({ method: 'delete', args: [] });
+    expect(captureMediaMock.finishCaptureItemDelete).not.toHaveBeenCalled();
+  });
+
+  it('marks non-signable, removes exact keys, confirms absence, then finishes', async () => {
+    useFake({ saved_items: [{ data: { id: ITEM_ID }, error: null }] });
+    captureMediaMock.readCaptureMediaManifest.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.markCaptureMediaDeleting.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.finishCaptureItemDelete.mockResolvedValueOnce(true);
+
+    await expect(deleteItemForUserWithMedia(TOKEN, USER_ID, ITEM_ID)).resolves.toBe(true);
+
+    expect(captureMediaMock.markCaptureMediaDeleting).toHaveBeenCalledWith({
+      id: ITEM_ID,
+      userId: USER_ID,
+    });
+    expect(mediaStorage.removeKeys).toHaveBeenCalledWith(MANIFEST.managedKeys);
+    expect(mediaStorage.listItemKeys).toHaveBeenCalledWith({ id: ITEM_ID, userId: USER_ID });
+    expect(captureMediaMock.finishCaptureItemDelete).toHaveBeenCalledWith({
+      id: ITEM_ID,
+      userId: USER_ID,
+    });
+
+    const order = [
+      captureMediaMock.readCaptureMediaManifest.mock.invocationCallOrder[0],
+      captureMediaMock.markCaptureMediaDeleting.mock.invocationCallOrder[0],
+      mediaStorage.removeKeys.mock.invocationCallOrder[0],
+      mediaStorage.listItemKeys.mock.invocationCallOrder[0],
+      captureMediaMock.finishCaptureItemDelete.mock.invocationCallOrder[0],
+    ];
+    expect(order).toEqual([...order].sort((left, right) => left - right));
+  });
+
+  it('tolerates keys that were already absent', async () => {
+    useFake({ saved_items: [{ data: { id: ITEM_ID }, error: null }] });
+    captureMediaMock.readCaptureMediaManifest.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.markCaptureMediaDeleting.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.finishCaptureItemDelete.mockResolvedValueOnce(true);
+    useMediaStorage({
+      listItemKeys: vi.fn().mockResolvedValue({ kind: 'ok', keys: [] }),
+    });
+
+    await expect(deleteItemForUserWithMedia(TOKEN, USER_ID, ITEM_ID)).resolves.toBe(true);
+
+    expect(captureMediaMock.finishCaptureItemDelete).toHaveBeenCalled();
+  });
+
+  it('throws and keeps the guard when Storage removal fails', async () => {
+    useFake({ saved_items: [{ data: { id: ITEM_ID }, error: null }] });
+    captureMediaMock.readCaptureMediaManifest.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.markCaptureMediaDeleting.mockResolvedValueOnce(MANIFEST);
+    useMediaStorage({
+      removeKeys: vi
+        .fn()
+        .mockResolvedValue({ kind: 'failed', error: new CaptureStorageError('remove failed') }),
+    });
+
+    await expect(deleteItemForUserWithMedia(TOKEN, USER_ID, ITEM_ID)).rejects.toBeInstanceOf(
+      CaptureStorageError,
+    );
+
+    expect(mediaStorage.listItemKeys).not.toHaveBeenCalled();
+    expect(captureMediaMock.finishCaptureItemDelete).not.toHaveBeenCalled();
+  });
+
+  it('throws when a managed key remains after removal', async () => {
+    useFake({ saved_items: [{ data: { id: ITEM_ID }, error: null }] });
+    captureMediaMock.readCaptureMediaManifest.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.markCaptureMediaDeleting.mockResolvedValueOnce(MANIFEST);
+    useMediaStorage({
+      listItemKeys: vi
+        .fn()
+        .mockResolvedValue({ kind: 'ok', keys: [MANIFEST.managedKeys[0] as string] }),
+    });
+
+    await expect(deleteItemForUserWithMedia(TOKEN, USER_ID, ITEM_ID)).rejects.toThrow(
+      'could not be confirmed',
+    );
+
+    expect(captureMediaMock.finishCaptureItemDelete).not.toHaveBeenCalled();
+  });
+
+  it('propagates a manifest read failure', async () => {
+    useFake({ saved_items: [{ data: { id: ITEM_ID }, error: null }] });
+    captureMediaMock.readCaptureMediaManifest.mockRejectedValueOnce(
+      new CaptureStorageError('manifest failed'),
+    );
+
+    await expect(deleteItemForUserWithMedia(TOKEN, USER_ID, ITEM_ID)).rejects.toBeInstanceOf(
+      CaptureStorageError,
+    );
+
+    expect(captureMediaMock.markCaptureMediaDeleting).not.toHaveBeenCalled();
+  });
+
+  it('propagates a finish failure and leaves the guard for a retry', async () => {
+    useFake({ saved_items: [{ data: { id: ITEM_ID }, error: null }] });
+    captureMediaMock.readCaptureMediaManifest.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.markCaptureMediaDeleting.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.finishCaptureItemDelete.mockRejectedValueOnce(
+      new CaptureStorageError('finish failed'),
+    );
+
+    await expect(deleteItemForUserWithMedia(TOKEN, USER_ID, ITEM_ID)).rejects.toBeInstanceOf(
+      CaptureStorageError,
+    );
+  });
+
+  it('returns false when the atomic finish reports the parent already gone', async () => {
+    useFake({ saved_items: [{ data: { id: ITEM_ID }, error: null }] });
+    captureMediaMock.readCaptureMediaManifest.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.markCaptureMediaDeleting.mockResolvedValueOnce(MANIFEST);
+    captureMediaMock.finishCaptureItemDelete.mockResolvedValueOnce(false);
+
+    await expect(deleteItemForUserWithMedia(TOKEN, USER_ID, ITEM_ID)).resolves.toBe(false);
+  });
+});
+
+describe('withItemMediaLock', () => {
+  it('serializes work for the same item', async () => {
+    const gate = deferred();
+    const started = deferred();
+    let active = 0;
+    let peak = 0;
+
+    const first = withItemMediaLock(ITEM_ID, async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      started.resolve();
+      await gate.promise;
+      active -= 1;
+    });
+    await started.promise;
+
+    const second = withItemMediaLock(ITEM_ID, async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      active -= 1;
+    });
+
+    expect(active).toBe(1);
+    gate.resolve();
+    await Promise.all([first, second]);
+    expect(peak).toBe(1);
+  });
+
+  it('keeps later work running after an earlier task rejects', async () => {
+    await expect(
+      withItemMediaLock(ITEM_ID, async () => {
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+
+    await expect(withItemMediaLock(ITEM_ID, async () => 'ok')).resolves.toBe('ok');
+  });
+
+  it('does not serialize unrelated items', async () => {
+    const gate = deferred();
+    const started = deferred();
+
+    const first = withItemMediaLock(ITEM_ID, async () => {
+      started.resolve();
+      await gate.promise;
+      return 'first';
+    });
+    await started.promise;
+
+    await expect(withItemMediaLock(OTHER_ITEM_ID, async () => 'other')).resolves.toBe('other');
+
+    gate.resolve();
+    await expect(first).resolves.toBe('first');
   });
 });

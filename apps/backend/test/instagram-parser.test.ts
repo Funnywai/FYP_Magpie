@@ -215,6 +215,60 @@ describe('data-media-type', () => {
   });
 });
 
+describe('post-page media URL extraction', () => {
+  it('prefers the root video_url with its signed query over sibling and version URLs', () => {
+    const parsed = parseInstagramPostPage(fixture('post-reel-url.html'), 'abc123', 'reel');
+
+    expect(parsed.mediaType).toBe('GraphVideo');
+    expect(parsed.videoUrl).toBe(
+      'https://scontent.cdninstagram.com/v/root.mp4?efg=signed%2Bvalue&oh=01',
+    );
+  });
+
+  it('decodes one escaped JSON layer and reads progressive video_versions', () => {
+    const parsed = parseInstagramPostPage(fixture('post-reel-escaped.html'), 'abc123', 'reel');
+
+    expect(parsed.mediaType).toBe('GraphVideo');
+    expect(parsed.videoUrl).toBe('https://scontent.cdninstagram.com/v/escaped.mp4?efg=abc&oh=02');
+  });
+
+  it('ignores a nested carousel child that repeats the shortcode', () => {
+    const parsed = parseInstagramPostPage(fixture('post-nested-decoy.html'), 'abc123', 'reel');
+
+    expect(parsed.mediaType).toBe('GraphVideo');
+    expect(parsed.videoUrl).toBe('https://scontent.cdninstagram.com/v/root.mp4?efg=root');
+  });
+
+  it('rejects conflicting root media evidence', () => {
+    const parsed = parseInstagramPostPage(fixture('post-conflict.html'), 'abc123', 'reel');
+
+    expect(parsed.mediaType).toBeNull();
+    expect(parsed.videoUrl).toBeNull();
+  });
+
+  it('keeps a recognized reel with no safe media candidate', () => {
+    const parsed = parseInstagramPostPage(fixture('post-reel-invalid-url.html'), 'abc123', 'reel');
+
+    expect(parsed.mediaType).toBe('GraphVideo');
+    expect(parsed.videoUrl).toBeNull();
+  });
+});
+
+describe('generic og:description shell copy', () => {
+  it('drops the shell description and lets the real Caption div win', () => {
+    expect(parseFixture('generic-og-caption.html').caption).toBe(
+      'Real reel caption from the embed body.',
+    );
+  });
+
+  it('does not treat generic shell copy as a caption', () => {
+    const parsed = parseFixture('generic-og-only.html');
+
+    expect(parsed.caption).toBeNull();
+    expect(parsed.mediaType).toBe('GraphVideo');
+  });
+});
+
 describe('malformed input', () => {
   it('returns all nulls for garbage without throwing', () => {
     const html = fixture('garbage.html');

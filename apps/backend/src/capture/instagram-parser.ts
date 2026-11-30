@@ -13,6 +13,7 @@ export interface ParsedInstagramPostPage {
   mediaType: InstagramMediaType | null;
   caption: string | null;
   carousel: boolean;
+  videoUrl: string | null;
 }
 
 const CAPTION_KEY = 'edge_media_to_caption';
@@ -20,8 +21,13 @@ const OWNER_KEY = 'owner';
 const VIDEO_KEY = 'video_url';
 const POST_CAPTION_PREFIX =
   /^\d[\d,.]*[KMB]?\s+likes?,\s+\d[\d,.]*[KMB]?\s+comments?\s+-\s+.+?\s+on\s+.+?:\s*/i;
-const POST_MEDIA_WINDOW = 1_000;
-const POST_PRODUCT_WINDOW = 200;
+
+/** Shell copy Instagram serves before any real caption is available. */
+const GENERIC_OG_DESCRIPTION = [
+  /^Instagram$/i,
+  /^See Instagram photos and videos from\b/i,
+  /^See Instagram photos and videos(?:\.|…|\.\.\.)?$/i,
+];
 
 const NAMED_ENTITIES: Readonly<Record<string, string>> = {
   amp: '&',
@@ -622,6 +628,7 @@ function validVideoUrl(value: string): string | null {
   try {
     const url = new URL(value);
     if (url.protocol !== 'https:' || url.username !== '' || url.password !== '') return null;
+    if (url.port !== '' || url.hash !== '') return null;
     return value;
   } catch {
     return null;
@@ -663,7 +670,12 @@ function findOgDescriptionContent(tags: readonly HtmlTag[]): string | null {
 
 function extractOgDescription(tags: readonly HtmlTag[]): string | null {
   const content = findOgDescriptionContent(tags);
-  return content === null ? null : nonBlank(content);
+  if (content === null) return null;
+  const value = nonBlank(content);
+  if (value === null) return null;
+  const trimmed = value.trim();
+  if (GENERIC_OG_DESCRIPTION.some((pattern) => pattern.test(trimmed))) return null;
+  return value;
 }
 
 function hasClassToken(tag: HtmlTag, token: string): boolean {
@@ -762,103 +774,311 @@ interface PostMediaEvidence {
   mediaType: number | null;
   productType: string | null;
   carousel: boolean;
+  videoUrl: string | null;
 }
 
-interface PostMediaPattern {
-  code: string;
-  takenAt: string;
-  mediaType: string;
-  productType: string;
-  quote: string;
-  carouselCount: string;
+type PostMediaScan =
+  { kind: 'found'; evidence: PostMediaEvidence } | { kind: 'conflict' } | { kind: 'none' };
+
+type DirectField =
+  | { kind: 'string'; value: string }
+  | { kind: 'number'; value: number }
+  | { kind: 'array'; slice: string }
+  | { kind: 'object'; slice: string }
+  | { kind: 'other' };
+
+interface JsonObjectSpan {
+  start: number;
+  end: number;
+  parent: number | null;
 }
 
-function postMediaPatterns(shortcode: string): PostMediaPattern[] {
-  return [
-    {
-      code: `"code":"${shortcode}"`,
-      takenAt: '"taken_at":',
-      mediaType: '"media_type":',
-      productType: '"product_type":',
-      quote: '"',
-      carouselCount: '"carousel_media_count":',
-    },
-    {
-      code: `\\"code\\":\\"${shortcode}\\"`,
-      takenAt: '\\"taken_at\\":',
-      mediaType: '\\"media_type\\":',
-      productType: '\\"product_type\\":',
-      quote: '\\"',
-      carouselCount: '\\"carousel_media_count\\":',
-    },
-  ];
-}
+function scanRawArray(source: string, start: number): string | null {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
 
-function readPostNumber(source: string, start: number): number | null {
-  let index = start;
-  while (index < source.length && isWhitespace(source[index] ?? '')) index += 1;
-
-  const digitsStart = index;
-  while (index < source.length) {
+  for (let index = start; index < source.length; index += 1) {
     const char = source[index];
-    if (char === undefined || char < '0' || char > '9') break;
-    index += 1;
-  }
-  if (index === digitsStart) return null;
+    if (char === undefined) break;
 
-  return Number.parseInt(source.slice(digitsStart, index), 10);
-}
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
 
-function readPostQuoted(source: string, start: number, quote: string): string | null {
-  let index = start;
-  while (index < source.length && isWhitespace(source[index] ?? '')) index += 1;
-  if (!source.startsWith(quote, index)) return null;
-
-  const valueStart = index + quote.length;
-  const end = source.indexOf(quote, valueStart);
-  return end === -1 ? null : source.slice(valueStart, end);
-}
-
-/**
- * The root media node carries the shortcode, then `taken_at` and `media_type`;
- * related nodes can repeat the shortcode with a media type but no `taken_at`.
- */
-function findPostMediaEvidence(html: string, shortcode: string): PostMediaEvidence {
-  for (const pattern of postMediaPatterns(shortcode)) {
-    let from = 0;
-    while (from < html.length) {
-      const codeIndex = html.indexOf(pattern.code, from);
-      if (codeIndex === -1) break;
-
-      const afterCode = codeIndex + pattern.code.length;
-      const mediaIndex = html.indexOf(pattern.mediaType, afterCode);
-      const takenAtIndex = html.indexOf(pattern.takenAt, afterCode);
-      if (
-        mediaIndex === -1 ||
-        takenAtIndex === -1 ||
-        takenAtIndex > mediaIndex ||
-        mediaIndex - afterCode > POST_MEDIA_WINDOW
-      ) {
-        from = afterCode;
-        continue;
-      }
-
-      const mediaType = readPostNumber(html, mediaIndex + pattern.mediaType.length);
-      const productIndex = html.indexOf(pattern.productType, mediaIndex + pattern.mediaType.length);
-      const productType =
-        productIndex !== -1 && productIndex - mediaIndex <= POST_PRODUCT_WINDOW
-          ? readPostQuoted(html, productIndex + pattern.productType.length, pattern.quote)
-          : null;
-      const carouselIndex = html.indexOf(pattern.carouselCount, afterCode);
-      const carousel =
-        mediaType === 8 ||
-        productType === 'carousel_container' ||
-        (carouselIndex !== -1 && carouselIndex - afterCode <= POST_MEDIA_WINDOW);
-      return { mediaType, productType, carousel };
+    if (char === '"') {
+      inString = true;
+    } else if (char === '[') {
+      depth += 1;
+    } else if (char === ']') {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, index + 1);
+      if (depth < 0) return null;
     }
   }
 
-  return { mediaType: null, productType: null, carousel: false };
+  return null;
+}
+
+function jsonObjectSpans(source: string): JsonObjectSpan[] {
+  const spans: JsonObjectSpan[] = [];
+  const stack: number[] = [];
+  let inString = false;
+  let escaped = false;
+
+  for (let index = 0; index < source.length; index += 1) {
+    const char = source[index];
+    if (char === undefined) break;
+
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+
+    if (char === '"') {
+      inString = true;
+    } else if (char === '{') {
+      stack.push(index);
+    } else if (char === '}') {
+      const start = stack.pop();
+      if (start !== undefined) {
+        spans.push({
+          start,
+          end: index + 1,
+          parent: stack.length > 0 ? (stack[stack.length - 1] ?? null) : null,
+        });
+      }
+    }
+  }
+
+  return spans;
+}
+
+function directFieldsOf(source: string, span: JsonObjectSpan): Map<string, DirectField> {
+  const fields = new Map<string, DirectField>();
+  let index = span.start + 1;
+
+  while (index < span.end - 1) {
+    index = skipWhitespace(source, index);
+    if (index >= span.end - 1) break;
+    if (source[index] !== '"') {
+      index += 1;
+      continue;
+    }
+
+    const keyEnd = scanRawString(source, index);
+    if (keyEnd === null) break;
+    const key = parseJsonString(source.slice(index, keyEnd + 1));
+    if (key === null) {
+      index = keyEnd + 1;
+      continue;
+    }
+
+    index = skipWhitespace(source, keyEnd + 1);
+    if (source[index] !== ':') {
+      index += 1;
+      continue;
+    }
+    index = skipWhitespace(source, index + 1);
+
+    const marker = source[index];
+    if (marker === '"') {
+      const valueEnd = scanRawString(source, index);
+      if (valueEnd === null) break;
+      const value = parseJsonString(source.slice(index, valueEnd + 1));
+      if (value !== null) fields.set(key, { kind: 'string', value });
+      index = valueEnd + 1;
+    } else if (marker === '{') {
+      const slice = scanRawObject(source, index);
+      if (slice === null) break;
+      fields.set(key, { kind: 'object', slice });
+      index += slice.length;
+    } else if (marker === '[') {
+      const slice = scanRawArray(source, index);
+      if (slice === null) break;
+      fields.set(key, { kind: 'array', slice });
+      index += slice.length;
+    } else {
+      const valueStart = index;
+      while (index < span.end) {
+        const char = source[index] ?? '';
+        if (isWhitespace(char) || char === ',' || char === '}') break;
+        index += 1;
+      }
+      const raw = source.slice(valueStart, index);
+      if (/^-?\d+(?:\.\d+)?$/.test(raw)) {
+        fields.set(key, { kind: 'number', value: Number(raw) });
+      } else {
+        fields.set(key, { kind: 'other' });
+      }
+    }
+
+    index = skipWhitespace(source, index);
+    if (source[index] === ',') {
+      index += 1;
+      continue;
+    }
+    if (source[index] === '}') break;
+    index += 1;
+  }
+
+  return fields;
+}
+
+function decodeEscapedDocumentOnce(source: string): string | null {
+  if (!source.includes('\\"')) return null;
+
+  return source.replace(/\\(u[0-9a-fA-F]{4}|["\\/bfnrt])/g, (match, body: string): string => {
+    if (body.startsWith('u')) {
+      const codePoint = Number.parseInt(body.slice(1), 16);
+      if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff) return match;
+      if (codePoint >= 0xd800 && codePoint <= 0xdfff) return match;
+      return String.fromCodePoint(codePoint);
+    }
+    switch (body) {
+      case '"':
+        return '"';
+      case '\\':
+        return '\\';
+      case '/':
+        return '/';
+      case 'b':
+        return '\b';
+      case 'f':
+        return '\f';
+      case 'n':
+        return '\n';
+      case 'r':
+        return '\r';
+      case 't':
+        return '\t';
+      default:
+        return match;
+    }
+  });
+}
+
+function videoUrlFromFields(fields: ReadonlyMap<string, DirectField>): string | null {
+  const direct = fields.get(VIDEO_KEY);
+  if (direct?.kind === 'string') {
+    const url = validVideoUrl(direct.value);
+    if (url !== null) return url;
+  }
+
+  const versions = fields.get('video_versions');
+  if (versions?.kind === 'array') {
+    for (const value of rawStringValues(versions.slice, 'url')) {
+      const url = validVideoUrl(value);
+      if (url !== null) return url;
+    }
+  }
+
+  return null;
+}
+
+interface RootMediaCandidate {
+  start: number;
+  end: number;
+  evidence: PostMediaEvidence;
+}
+
+function rootCandidates(source: string, shortcode: string): RootMediaCandidate[] {
+  const needle = `"code":"${shortcode}"`;
+  const spans = jsonObjectSpans(source);
+  const byStart = new Map(spans.map((span) => [span.start, span]));
+  const seen = new Set<number>();
+  const candidates: RootMediaCandidate[] = [];
+  let from = 0;
+
+  while (from < source.length) {
+    const codeIndex = source.indexOf(needle, from);
+    if (codeIndex === -1) break;
+    from = codeIndex + needle.length;
+
+    let span = spans
+      .filter((candidate) => candidate.start < codeIndex && codeIndex < candidate.end)
+      .sort((left, right) => left.start - right.start)
+      .pop();
+
+    while (span !== undefined) {
+      if (seen.has(span.start)) {
+        span = span.parent === null ? undefined : byStart.get(span.parent);
+        continue;
+      }
+
+      const fields = directFieldsOf(source, span);
+      const code = fields.get('code');
+      const takenAt = fields.get('taken_at');
+      const mediaType = fields.get('media_type');
+      if (
+        code?.kind === 'string' &&
+        code.value === shortcode &&
+        takenAt?.kind === 'number' &&
+        mediaType?.kind === 'number'
+      ) {
+        seen.add(span.start);
+        const product = fields.get('product_type');
+        const productType = product?.kind === 'string' ? product.value : null;
+        const carousel =
+          mediaType.value === 8 ||
+          productType === 'carousel_container' ||
+          fields.has('carousel_media_count') ||
+          fields.has('img_index');
+        candidates.push({
+          start: span.start,
+          end: span.end,
+          evidence: {
+            mediaType: mediaType.value,
+            productType,
+            carousel,
+            videoUrl: videoUrlFromFields(fields),
+          },
+        });
+      }
+
+      span = span.parent === null ? undefined : byStart.get(span.parent);
+    }
+  }
+
+  return candidates
+    .filter(
+      (candidate) =>
+        !candidates.some(
+          (other) =>
+            other !== candidate && other.start < candidate.start && candidate.end <= other.end,
+        ),
+    )
+    .sort((left, right) => left.start - right.start);
+}
+
+function scanPostMedia(source: string, shortcode: string): PostMediaScan {
+  const candidates = rootCandidates(source, shortcode);
+  if (candidates.length === 0) return { kind: 'none' };
+
+  const signatures = new Set(
+    candidates.map(
+      ({ evidence }) =>
+        `${String(evidence.mediaType)}|${evidence.productType ?? ''}|${String(evidence.carousel)}`,
+    ),
+  );
+  if (signatures.size > 1) return { kind: 'conflict' };
+
+  const first = candidates[0];
+  return first === undefined ? { kind: 'none' } : { kind: 'found', evidence: first.evidence };
+}
+
+function findPostMediaEvidence(html: string, shortcode: string): PostMediaScan {
+  const direct = scanPostMedia(html, shortcode);
+  if (direct.kind !== 'none') return direct;
+
+  const decoded = decodeEscapedDocumentOnce(html);
+  if (decoded === null) return direct;
+  return scanPostMedia(decoded, shortcode);
 }
 
 /**
@@ -872,21 +1092,31 @@ export function parseInstagramPostPage(
 ): ParsedInstagramPostPage {
   const tags = readHtmlTags(html);
   const caption = captionFromPostDescription(findOgDescriptionContent(tags));
-  const evidence = findPostMediaEvidence(html, shortcode);
+  const scan = findPostMediaEvidence(html, shortcode);
 
-  if (evidence.carousel) return { caption, mediaType: null, carousel: true };
+  if (scan.kind !== 'found') {
+    return { caption, mediaType: null, carousel: false, videoUrl: null };
+  }
+
+  const evidence = scan.evidence;
+  if (evidence.carousel) return { caption, mediaType: null, carousel: true, videoUrl: null };
   if (
     kind === 'p' &&
     evidence.mediaType === 1 &&
     (evidence.productType === null || evidence.productType === 'feed')
   ) {
-    return { caption, mediaType: 'GraphImage', carousel: false };
+    return { caption, mediaType: 'GraphImage', carousel: false, videoUrl: null };
   }
   if (kind === 'reel' && evidence.mediaType === 2 && evidence.productType === 'clips') {
-    return { caption, mediaType: 'GraphVideo', carousel: false };
+    return {
+      caption,
+      mediaType: 'GraphVideo',
+      carousel: false,
+      videoUrl: evidence.videoUrl,
+    };
   }
 
-  return { caption, mediaType: null, carousel: false };
+  return { caption, mediaType: null, carousel: false, videoUrl: null };
 }
 
 export function parseInstagramEmbed(html: string): ParsedInstagramEmbed {

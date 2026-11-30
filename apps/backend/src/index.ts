@@ -7,6 +7,11 @@
  */
 import { serve } from '@hono/node-server';
 
+import {
+  readAsrProviderConfig,
+  readInstagramMediaPolicy,
+  readOcrProviderConfig,
+} from './ai/providers/config.js';
 import { createApp } from './app.js';
 import { initAuth, requireAuth } from './auth/require-auth.js';
 import { createInstagramRunCapture } from './capture/instagram.js';
@@ -18,9 +23,15 @@ import { insertCaptureForUser } from './db/items.js';
 // Fail fast on missing auth config instead of returning 401 for every request.
 initAuth();
 
+// Fail fast on unsupported capture/provider configuration. Keys stay optional:
+// a missing key only matters when an applicable video job reaches that provider.
+const mediaPolicy = readInstagramMediaPolicy();
+readOcrProviderConfig();
+readAsrProviderConfig();
+
 // Fail fast if SUPABASE_SERVICE_ROLE_KEY is missing. The key is never logged.
 const store = createSupabaseCaptureStore();
-const instagramRunCapture = createInstagramRunCapture();
+const instagramRunCapture = createInstagramRunCapture({ mediaPolicy });
 const worker = createCaptureWorker({
   store,
   runCapture: (item, checkpoint) =>
