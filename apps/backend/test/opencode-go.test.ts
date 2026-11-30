@@ -14,6 +14,9 @@ interface FetchCall {
 interface OcrRequestBody {
   model: string;
   stream: boolean;
+  stream_options: {
+    include_usage: boolean;
+  };
   messages: Array<{
     role: string;
     content: string | Array<Record<string, unknown>>;
@@ -52,12 +55,36 @@ function recordingFetch(handler: (url: string, init: RequestInit) => Promise<Res
   return { fetchImpl, calls };
 }
 
-function completion(content: string, finishReason?: string): Response {
-  const choice: Record<string, unknown> = { message: { content } };
-  if (finishReason !== undefined) choice.finish_reason = finishReason;
-  return new Response(JSON.stringify({ choices: [choice] }), {
+function sseResponse(events: string[], init?: ResponseInit): Response {
+  const body = events.map((event) => `data: ${event}\n\n`).join('');
+  return new Response(body, {
     status: 200,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'text/event-stream' },
+    ...init,
+  });
+}
+
+function completion(content: string, finishReason = 'stop'): Response {
+  return sseResponse([
+    JSON.stringify({ choices: [{ delta: { content } }] }),
+    JSON.stringify({ choices: [{ delta: {}, finish_reason: finishReason }] }),
+    '[DONE]',
+  ]);
+}
+
+function byteChunkedSse(text: string, chunkSize: number): Response {
+  const bytes = new TextEncoder().encode(text);
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        controller.enqueue(bytes.slice(offset, offset + chunkSize));
+      }
+      controller.close();
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
   });
 }
 
@@ -71,7 +98,7 @@ function parsedBody(call: FetchCall | undefined): OcrRequestBody {
 }
 
 function config(fetchImpl: typeof fetch) {
-  return { apiKey: 'go-key', model: 'deepseek-v4.1-flash', fetchImpl };
+  return { apiKey: 'go-key', model: 'test-model', fetchImpl };
 }
 
 function hangingFetch() {
@@ -151,6 +178,93 @@ describe('createOpenCodeGoOcrClient', () => {
     });
   });
 
+  it('assembles SSE deltas across byte boundaries and ignores comments and usage chunks', async () => {
+    const content = ocrContent([{ frameIndex: 0, text: '你好' }]);
+    const splitAt = Math.floor(content.length / 2);
+    const text = [
+      ': keepalive\r\n\r\n',
+      `data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant' } }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(0, splitAt) } }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(splitAt) } }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } })}\r\n\r\n`,
+      'data: [DONE]\r\n\r\n',
+    ].join('');
+    const { fetchImpl, calls } = recordingFetch(async () => byteChunkedSse(text, 7));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      frames: [{ frameIndex: 0, text: '你好' }],
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('rejects malformed SSE data and error events', async () => {
+    const malformed = recordingFetch(async () => sseResponse(['not-json']));
+    const malformedResult = await createOpenCodeGoOcrClient(config(malformed.fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+    expect(malformedResult).toMatchObject({
+      ok: false,
+      reason: 'ocr_failed',
+      detail: 'malformed',
+    });
+
+    const auth = recordingFetch(async () =>
+      sseResponse([JSON.stringify({ error: { message: 'MissingSessionID' } })]),
+    );
+    const authResult = await createOpenCodeGoOcrClient(config(auth.fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+    expect(authResult).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'auth' });
+  });
+
+  it('maps a mid-stream socket failure to network', async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ choices: [{ delta: { content: '{"frames":' } }] })}\n\n`,
+          ),
+        );
+        controller.error(new Error('socket closed'));
+      },
+    });
+    const { fetchImpl } = recordingFetch(async () => new Response(body, { status: 200 }));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'network' });
+  });
+
+  it('rejects a stream that ends without a finish reason or DONE marker', async () => {
+    const { fetchImpl } = recordingFetch(async () =>
+      sseResponse([
+        JSON.stringify({
+          choices: [{ delta: { content: ocrContent([{ frameIndex: 0, text: 'partial' }]) } }],
+        }),
+      ]),
+    );
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
   it('builds ordered frame blocks in ascending index with base64 JPEG data URLs', async () => {
     const a = Uint8Array.from([0x0a]);
     const b = Uint8Array.from([0x0b]);
@@ -175,8 +289,9 @@ describe('createOpenCodeGoOcrClient', () => {
     });
 
     const body = parsedBody(calls[0]);
-    expect(body.model).toBe('deepseek-v4.1-flash');
-    expect(body.stream).toBe(false);
+    expect(body.model).toBe('test-model');
+    expect(body.stream).toBe(true);
+    expect(body.stream_options).toEqual({ include_usage: true });
     expect(body.messages).toHaveLength(2);
     expect(body.messages[0]?.role).toBe('system');
     expect(body.messages[0]?.content).toBe(OCR_INSTRUCTION);
