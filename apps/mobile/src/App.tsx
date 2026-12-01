@@ -6,6 +6,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AuthProvider, useAuth } from './auth/AuthProvider';
 import { LangProvider } from './i18n/LangProvider';
 import { RootNavigator } from './navigation/RootNavigator';
+import { CaptureTrackerProvider } from './state/CaptureTrackerProvider';
 import { ItemsProvider } from './state/ItemsProvider';
 import { ThemeProvider } from './theme/ThemeProvider';
 import { useTheme } from './theme/useTheme';
@@ -26,7 +27,9 @@ function AccountBoundary() {
   const { session } = useAuth();
   return (
     <ItemsProvider key={session?.user.id ?? 'signed-out'}>
-      <Shell />
+      <CaptureTrackerProvider>
+        <Shell />
+      </CaptureTrackerProvider>
     </ItemsProvider>
   );
 }

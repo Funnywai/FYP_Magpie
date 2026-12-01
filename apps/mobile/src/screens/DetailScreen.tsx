@@ -19,8 +19,9 @@ import { Txt } from '../components/Txt';
 import { useLang } from '../i18n/LangProvider';
 import { getItemDetail, getItemThumbnailUrl } from '../lib/api';
 import type { RootNav, RootParamList } from '../navigation/types';
+import { useCapturedItem } from '../state/CaptureTrackerProvider';
 import { isTerminalStatus } from '../state/capture-poll';
-import { catchUpDecision, detailFailureOutcome } from '../state/detail-view';
+import { catchUpDecision, detailFailureOutcome, detailReadSource, showRefreshStatus } from '../state/detail-view';
 import { failureFor, toUiItem } from '../state/item-mapper';
 import { useItems } from '../state/ItemsProvider';
 import { border, radius } from '../theme/tokens';
@@ -70,6 +71,13 @@ export function DetailScreen() {
   const catchUpPending = useRef<string | null>(null);
   // A newer refresh owns the button state, so an older one cannot re-enable it.
   const refreshId = useRef(0);
+  // Tracked items are kept current by the global tracker; untracked ones read on focus.
+  const captured = useCapturedItem(id);
+  const readSource = detailReadSource({
+    tracked: captured.tracked,
+    pending: captured.pending,
+    error: captured.error,
+  });
 
   const fetchDetail = useCallback(
     async (showLoading: boolean) => {
@@ -142,14 +150,31 @@ export function DetailScreen() {
   // Fetch on focus; a blur or an id change aborts the read. No polling loop here.
   useFocusEffect(
     useCallback(() => {
-      if (!validId) return;
+      if (!validId || readSource === 'tracker') return;
       const hadSnapshot = snapshotRef.current?.item.id === id;
-      void fetchDetail(!hadSnapshot);
+      // A tracked item reaching terminal or a tracker error returns to the
+      // existing one-time read without a loading flash.
+      void fetchDetail(captured.tracked ? false : !hadSnapshot);
       return () => {
         controllerRef.current?.abort();
       };
-    }, [id, validId, fetchDetail]),
+      // `captured.pending` is intentional: a true→false transition must abort
+      // an in-flight error fallback before an older detail can overwrite the
+      // tracker's terminal snapshot.
+    }, [id, validId, readSource, captured.tracked, captured.pending, fetchDetail]),
   );
+
+  // Tracked snapshots arrive outside the focus fetch, so apply them as they land.
+  useEffect(() => {
+    if (captured.removed) {
+      snapshotRef.current = null;
+      setState({ kind: 'notFound' });
+      return;
+    }
+    if (!captured.snapshot || captured.snapshot.item.id !== id) return;
+    snapshotRef.current = captured.snapshot;
+    setState({ kind: 'loaded', detail: captured.snapshot, stale: false });
+  }, [captured.removed, captured.snapshot, id]);
 
   // When the server has reached a terminal state, refresh the Home list once.
   const loadedDetail = state.kind === 'loaded' && state.detail.item.id === id ? state.detail : null;
@@ -291,7 +316,9 @@ export function DetailScreen() {
             <Txt type="body" color="textSecondary">
               {s.processingA11y}
             </Txt>
-            <Button label={s.refreshStatus} variant="secondary" disabled={refreshing} onPress={() => void refreshStatus()} style={{ alignSelf: 'flex-start' }} />
+            {showRefreshStatus({ tracked: captured.tracked, error: captured.error }) && (
+              <Button label={s.refreshStatus} variant="secondary" disabled={refreshing} onPress={() => void refreshStatus()} style={{ alignSelf: 'flex-start' }} />
+            )}
           </View>
         )}
         {caption !== null && (

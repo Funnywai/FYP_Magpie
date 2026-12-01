@@ -11,9 +11,10 @@ import { StatusPill } from '../components/StatusPill';
 import { Tag } from '../components/Tag';
 import { Txt } from '../components/Txt';
 import { useLang } from '../i18n/LangProvider';
-import { ApiClientError, submitCapture } from '../lib/api';
+import { submitCapture } from '../lib/api';
 import type { RootNav, RootParamList } from '../navigation/types';
-import { pollCapture } from '../state/capture-poll';
+import { isTerminalStatus } from '../state/capture-poll';
+import { useCapturedItem, useCaptureTracker } from '../state/CaptureTrackerProvider';
 import { failureFor } from '../state/item-mapper';
 import { useItems } from '../state/ItemsProvider';
 import {
@@ -41,7 +42,7 @@ type Stage =
   | { kind: 'stopped'; notFound: boolean }
   | { kind: 'unconfirmed' };
 
-/** Transparent-modal route: the sheet is the screen. A real capture is queued, then tracked by polling. */
+/** Transparent-modal route: the sheet is the screen. A real capture is queued, then tracked by the global tracker. */
 export function ShareScreen() {
   const nav = useNavigation<RootNav>();
   const { params } = useRoute<RouteProp<RootParamList, 'Share'>>();
@@ -57,11 +58,13 @@ export function ShareScreen() {
   const [submitProblem, setSubmitProblem] = useState<SubmitProblem>(null);
   const [stage, setStage] = useState<Stage>({ kind: 'editing' });
   const [snapshot, setSnapshot] = useState<ItemDetailResponse | null>(null);
+  // The submitted item is owned by the global tracker; the screen only follows its entry.
+  const [itemId, setItemId] = useState<string | null>(null);
+  const captured = useCapturedItem(itemId);
+  const { trackItem } = useCaptureTracker();
 
-  // The run controller owns both the POST and the subsequent poll so close/unmount/account change cancels them.
+  // The run controller owns the POST so close/unmount/account change cancels it; polling lives in the tracker.
   const runRef = useRef<AbortController | null>(null);
-  // The server's item id survives a stopped run so "Check status" can resume the same item without a new POST.
-  const itemIdRef = useRef<string | null>(null);
   // A close during the POST may still have committed a row even without a response.
   const submitAttempted = useRef(false);
   // Synchronous guard set before any await: two rapid taps must not create two rows.
@@ -92,7 +95,7 @@ export function ShareScreen() {
   useEffect(() => {
     if (sharedUrl === undefined) return;
     runRef.current?.abort();
-    itemIdRef.current = null;
+    setItemId(null);
     setUrl(sharedUrl);
     setStage({ kind: 'editing' });
     setSubmitProblem(null);
@@ -128,46 +131,6 @@ export function ShareScreen() {
     setUrl(next);
     if (invalid) setInvalid(false);
     if (submitProblem !== null) setSubmitProblem(null);
-  };
-
-  // One tracking helper for the 202 path and the "Check status" button.
-  const startTracking = async () => {
-    const itemId = itemIdRef.current;
-    if (!itemId) return;
-
-    // A newer run supersedes the previous one.
-    runRef.current?.abort();
-    const controller = new AbortController();
-    runRef.current = controller;
-    setStage({ kind: 'tracking' });
-
-    const result = await pollCapture(itemId, controller.signal, (snap) => {
-      if (!controller.signal.aborted) setSnapshot(snap);
-    });
-    if (controller.signal.aborted) return;
-
-    if (result.kind === 'terminal') {
-      setSnapshot(result.snapshot);
-      setStage({ kind: 'terminal' });
-      void reload();
-      return;
-    }
-
-    // Aborted runs make no state writes.
-    if (result.reason === 'aborted') return;
-
-    if (
-      result.reason === 'request_failed' &&
-      result.error instanceof ApiClientError &&
-      result.error.code === 'NOT_FOUND'
-    ) {
-      // No automatic retry: the item is gone.
-      setStage({ kind: 'stopped', notFound: true });
-      return;
-    }
-
-    // Timeout or an unreadable result: keep the last snapshot and offer a manual same-item check.
-    setStage({ kind: 'stopped', notFound: false });
   };
 
   const save = () => {
@@ -206,11 +169,11 @@ export function ShareScreen() {
         });
         if (controller.signal.aborted) return;
 
-        itemIdRef.current = response.itemId;
+        setItemId(response.itemId);
         setSnapshot(null);
         setStage({ kind: 'tracking' });
+        trackItem(response.itemId);
         void reload();
-        await startTracking();
       } catch (error) {
         if (isSubmitAbort(error, controller.signal)) return;
 
@@ -251,25 +214,39 @@ export function ShareScreen() {
     })();
   };
 
-  const checkStatus = () => {
-    // Same itemId, no POST.
-    void startTracking();
-  };
+  // The tracker owns polling; mirror its entry into the sheet's stages.
+  useEffect(() => {
+    if (!itemId) return;
+
+    if (captured.removed) {
+      setStage({ kind: 'stopped', notFound: true });
+      return;
+    }
+
+    if (!captured.snapshot) return;
+
+    setSnapshot(captured.snapshot);
+    if (isTerminalStatus(captured.snapshot.item.status)) {
+      setStage({ kind: 'terminal' });
+      void reload();
+    } else {
+      setStage({ kind: 'tracking' });
+    }
+  }, [captured.removed, captured.snapshot, itemId, reload]);
 
   const viewDetails = () => {
-    runRef.current?.abort();
-    const itemId = itemIdRef.current;
-    if (itemId) nav.replace('Detail', { id: itemId });
+    const id = itemId;
+    if (id) nav.replace('Detail', { id });
   };
 
-  // Close = abort tracking, refresh once if a row may exist, slide out, then pop the route.
+  // Close = refresh once if a row may exist, slide out, then pop the route. The tracker keeps polling.
   const close = () => {
     if (closing.current) return;
     closing.current = true;
     runRef.current?.abort();
     if (
       closeShouldReload({
-        itemId: itemIdRef.current,
+        itemId,
         submitAttempted: submitAttempted.current,
       })
     ) {
@@ -394,16 +371,6 @@ export function ShareScreen() {
               <Txt type="body" color="textSecondary">
                 {s.notFoundHint}
               </Txt>
-              <Button label={s.close} variant="secondary" onPress={close} />
-            </>
-          )}
-          {stage.kind === 'stopped' && !stage.notFound && (
-            <>
-              {snapshot && <StatusPill status={snapshot.item.status} />}
-              <Txt type="body" color="textSecondary">
-                {s.statusUnknown}
-              </Txt>
-              <Button label={s.checkStatus} onPress={checkStatus} />
               <Button label={s.close} variant="secondary" onPress={close} />
             </>
           )}

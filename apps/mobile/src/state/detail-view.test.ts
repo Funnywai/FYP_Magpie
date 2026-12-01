@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { ApiClientError } from '../lib/api-error';
-import { catchUpDecision, detailFailureOutcome } from './detail-view';
+import { catchUpDecision, detailFailureOutcome, detailReadSource, showRefreshStatus } from './detail-view';
 
 const ITEM_ID = '7f3c1a2e-0000-4000-8000-000000000001';
 
@@ -101,5 +101,38 @@ describe('catchUpDecision', () => {
         detailTerminal: false,
       }).should,
     ).toBe(false);
+  });
+});
+
+describe('detailReadSource', () => {
+  it('lets a healthy pending tracker own the read', () => {
+    expect(detailReadSource({ tracked: true, pending: true, error: false })).toBe('tracker');
+  });
+
+  it('returns a terminal tracked item to the one-time focus read', () => {
+    expect(detailReadSource({ tracked: true, pending: false, error: false })).toBe('focus-fetch');
+  });
+
+  it('returns a failing tracker to the focus read for error recovery', () => {
+    expect(detailReadSource({ tracked: true, pending: true, error: true })).toBe('focus-fetch');
+  });
+
+  it('keeps the focus read for an untracked item', () => {
+    expect(detailReadSource({ tracked: false, pending: false, error: false })).toBe('focus-fetch');
+    expect(detailReadSource({ tracked: false, pending: true, error: false })).toBe('focus-fetch');
+  });
+});
+
+describe('showRefreshStatus', () => {
+  it('hides manual refresh for a healthy tracked item', () => {
+    expect(showRefreshStatus({ tracked: true, error: false })).toBe(false);
+  });
+
+  it('shows manual refresh for an untracked item', () => {
+    expect(showRefreshStatus({ tracked: false, error: false })).toBe(true);
+  });
+
+  it('shows manual refresh once the tracker has failed', () => {
+    expect(showRefreshStatus({ tracked: true, error: true })).toBe(true);
   });
 });
