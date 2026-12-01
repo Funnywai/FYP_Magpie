@@ -835,7 +835,7 @@ describeDb('Part 4 capture media against real Supabase Storage', () => {
         const frames = await syntheticFrames();
         const ocr = createOpenCodeGoOcrClient({
           apiKey: liveEnv('OPENCODE_GO_API_KEY'),
-          model: process.env.OCR_MODEL?.trim() || 'deepseek-v4.1-flash',
+          model: liveEnv('OCR_MODEL'),
         });
 
         const result = await ocr({ sessionId: `magpie-live-synthetic-${randomUUID()}`, frames });

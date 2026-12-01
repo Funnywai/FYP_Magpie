@@ -14,6 +14,9 @@ interface FetchCall {
 interface OcrRequestBody {
   model: string;
   stream: boolean;
+  stream_options: {
+    include_usage: boolean;
+  };
   messages: Array<{
     role: string;
     content: string | Array<Record<string, unknown>>;
@@ -52,17 +55,157 @@ function recordingFetch(handler: (url: string, init: RequestInit) => Promise<Res
   return { fetchImpl, calls };
 }
 
-function completion(content: string, finishReason?: string): Response {
-  const choice: Record<string, unknown> = { message: { content } };
-  if (finishReason !== undefined) choice.finish_reason = finishReason;
-  return new Response(JSON.stringify({ choices: [choice] }), {
+function sseResponse(events: string[], init?: ResponseInit): Response {
+  const body = events.map((event) => `data: ${event}\n\n`).join('');
+  return new Response(body, {
     status: 200,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'text/event-stream' },
+    ...init,
   });
+}
+
+function completion(content: string, finishReason = 'stop'): Response {
+  return sseResponse([
+    JSON.stringify({ choices: [{ delta: { content } }] }),
+    JSON.stringify({ choices: [{ delta: {}, finish_reason: finishReason }] }),
+    '[DONE]',
+  ]);
+}
+
+function byteChunkedSse(text: string, chunkSize: number): Response {
+  const bytes = new TextEncoder().encode(text);
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        controller.enqueue(bytes.slice(offset, offset + chunkSize));
+      }
+      controller.close();
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function rawSseResponse(text: string): Response {
+  return new Response(text, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function streamingSseText(
+  text: string,
+  chunkSize: number,
+): { response: Response; wasCancelled: () => boolean } {
+  const bytes = new TextEncoder().encode(text);
+  let offset = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (offset >= bytes.length) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(bytes.slice(offset, offset + chunkSize));
+      offset += chunkSize;
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return {
+    response: new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    }),
+    wasCancelled: () => cancelled,
+  };
 }
 
 function ocrContent(frames: Array<{ frameIndex: number; text: string }>): string {
   return JSON.stringify({ frames });
+}
+
+const FIVE_FRAME_RESULTS = Array.from({ length: 5 }, (_, index) => ({
+  frameIndex: index,
+  text: `frame ${index}`,
+}));
+
+function fiveFrameDonePrefix(): string {
+  return (
+    `data: ${JSON.stringify({ choices: [{ delta: { content: ocrContent(FIVE_FRAME_RESULTS) } }] })}\n\n` +
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+    'data: [DONE]\n\n'
+  );
+}
+
+function fiveFrameInput() {
+  return {
+    sessionId: 's',
+    frames: FIVE_FRAME_RESULTS.map((frame) => ({
+      index: frame.frameIndex,
+      jpeg: Uint8Array.from([frame.frameIndex]),
+    })),
+  };
+}
+
+function chunkedSseResponse(chunks: string[]): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(new TextEncoder().encode(chunk));
+      }
+      controller.close();
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function disconnectAfterSse(text: string): Response {
+  const encoder = new TextEncoder();
+  let sent = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!sent) {
+        sent = true;
+        controller.enqueue(encoder.encode(text));
+        return;
+      }
+      controller.error(new Error('socket closed'));
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function stallingSseFetch(text: string): typeof fetch {
+  const encoder = new TextEncoder();
+  return async (_input, init) => {
+    const signal = init?.signal;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(text));
+        const fail = () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          controller.error(error);
+        };
+        if (signal?.aborted) fail();
+        else signal?.addEventListener('abort', fail, { once: true });
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  };
 }
 
 function parsedBody(call: FetchCall | undefined): OcrRequestBody {
@@ -71,7 +214,7 @@ function parsedBody(call: FetchCall | undefined): OcrRequestBody {
 }
 
 function config(fetchImpl: typeof fetch) {
-  return { apiKey: 'go-key', model: 'deepseek-v4.1-flash', fetchImpl };
+  return { apiKey: 'go-key', model: 'test-model', fetchImpl };
 }
 
 function hangingFetch() {
@@ -151,6 +294,210 @@ describe('createOpenCodeGoOcrClient', () => {
     });
   });
 
+  it('assembles SSE deltas across byte boundaries and ignores comments and usage chunks', async () => {
+    const content = ocrContent([{ frameIndex: 0, text: '你好' }]);
+    const splitAt = Math.floor(content.length / 2);
+    const text = [
+      ': keepalive\r\n\r\n',
+      `data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant' } }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(0, splitAt) } }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(splitAt) } }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\r\n\r\n`,
+      `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 2, total_tokens: 3 } })}\r\n\r\n`,
+      'data: [DONE]\r\n\r\n',
+    ].join('');
+    const { fetchImpl, calls } = recordingFetch(async () => byteChunkedSse(text, 7));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      frames: [{ frameIndex: 0, text: '你好' }],
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('rejects malformed SSE data and error events', async () => {
+    const malformed = recordingFetch(async () => sseResponse(['not-json']));
+    const malformedResult = await createOpenCodeGoOcrClient(config(malformed.fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+    expect(malformedResult).toMatchObject({
+      ok: false,
+      reason: 'ocr_failed',
+      detail: 'malformed',
+    });
+
+    const auth = recordingFetch(async () =>
+      sseResponse([JSON.stringify({ error: { message: 'MissingSessionID' } })]),
+    );
+    const authResult = await createOpenCodeGoOcrClient(config(auth.fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+    expect(authResult).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'auth' });
+  });
+
+  it('maps a mid-stream socket failure to network', async () => {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `data: ${JSON.stringify({ choices: [{ delta: { content: '{"frames":' } }] })}\n\n`,
+          ),
+        );
+        controller.error(new Error('socket closed'));
+      },
+    });
+    const { fetchImpl } = recordingFetch(async () => new Response(body, { status: 200 }));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'network' });
+  });
+
+  it('maps a disconnect after [DONE] to network', async () => {
+    const { fetchImpl } = recordingFetch(async () => disconnectAfterSse(fiveFrameDonePrefix()));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'network' });
+  });
+
+  it('rejects a stream that ends without a finish reason or DONE marker', async () => {
+    const { fetchImpl } = recordingFetch(async () =>
+      sseResponse([
+        JSON.stringify({
+          choices: [{ delta: { content: ocrContent([{ frameIndex: 0, text: 'partial' }]) } }],
+        }),
+      ]),
+    );
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('rejects a stream that ends after finish_reason without [DONE]', async () => {
+    const { fetchImpl } = recordingFetch(async () =>
+      sseResponse([
+        JSON.stringify({
+          choices: [{ delta: { content: ocrContent([{ frameIndex: 0, text: 'complete' }]) } }],
+        }),
+        JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+      ]),
+    );
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('rejects a [DONE] event that is not terminated by a blank line', async () => {
+    const body =
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: ocrContent([{ frameIndex: 0, text: 'complete' }]) } }],
+      })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+      'data: [DONE]\n';
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('rejects a named SSE error event', async () => {
+    const body =
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: ocrContent([{ frameIndex: 0, text: 'complete' }]) } }],
+      })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+      'event: error\ndata:\n\n' +
+      'data: [DONE]\n\n';
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('rejects a named SSE error event after [DONE]', async () => {
+    const body = fiveFrameDonePrefix() + 'event: error\ndata:\n\n';
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('rejects content deltas that only complete the JSON after [DONE]', async () => {
+    const content = ocrContent(FIVE_FRAME_RESULTS);
+    const body =
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: content.slice(0, -2) } }],
+      })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+      'data: [DONE]\n\n' +
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: content.slice(-2) } }],
+      })}\n\n`;
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('rejects OCR content delivered entirely after [DONE]', async () => {
+    const body =
+      'data: [DONE]\n\n' +
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: ocrContent(FIVE_FRAME_RESULTS) } }],
+      })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`;
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('accepts keepalive comments after [DONE]', async () => {
+    const body = fiveFrameDonePrefix() + ': keepalive\n\n';
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
+
+    expect(result).toEqual({
+      ok: true,
+      frames: FIVE_FRAME_RESULTS.map((frame) => ({
+        frameIndex: frame.frameIndex,
+        text: frame.text,
+      })),
+    });
+  });
+
   it('builds ordered frame blocks in ascending index with base64 JPEG data URLs', async () => {
     const a = Uint8Array.from([0x0a]);
     const b = Uint8Array.from([0x0b]);
@@ -175,8 +522,9 @@ describe('createOpenCodeGoOcrClient', () => {
     });
 
     const body = parsedBody(calls[0]);
-    expect(body.model).toBe('deepseek-v4.1-flash');
-    expect(body.stream).toBe(false);
+    expect(body.model).toBe('test-model');
+    expect(body.stream).toBe(true);
+    expect(body.stream_options).toEqual({ include_usage: true });
     expect(body.messages).toHaveLength(2);
     expect(body.messages[0]?.role).toBe('system');
     expect(body.messages[0]?.content).toBe(OCR_INSTRUCTION);
@@ -277,6 +625,17 @@ describe('createOpenCodeGoOcrClient', () => {
     expect(calls).toHaveLength(1);
   }, 1000);
 
+  it('times out when the body stalls after [DONE]', async () => {
+    const { fetchImpl, calls } = recordingFetch(stallingSseFetch(fiveFrameDonePrefix()));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl), { timeoutMs: 10 })(
+      fiveFrameInput(),
+    );
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'timeout' });
+    expect(calls).toHaveLength(1);
+  }, 1000);
+
   it('aborts a response that exceeds the 256 KiB streaming cap', async () => {
     const stream = streamingBody(4, 100 * 1024);
     const { fetchImpl, calls } = recordingFetch(async () => stream.response);
@@ -289,6 +648,57 @@ describe('createOpenCodeGoOcrClient', () => {
     expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
     expect(stream.wasCancelled()).toBe(true);
     expect(calls).toHaveLength(1);
+  });
+
+  it('counts complete comments and events toward the 256 KiB response cap', async () => {
+    const frames = Array.from({ length: 5 }, (_, index) => ({
+      frameIndex: index,
+      text: `frame ${index}`,
+    }));
+    const comments = `: ${'x'.repeat(16 * 1024)}\n\n`.repeat(20);
+    const body =
+      comments +
+      `data: ${JSON.stringify({ choices: [{ delta: { content: ocrContent(frames) } }] })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+      'data: [DONE]\n\n';
+    const stream = streamingSseText(body, 32 * 1024);
+    const { fetchImpl, calls } = recordingFetch(async () => stream.response);
+
+    expect(Buffer.byteLength(body)).toBeGreaterThan(256 * 1024);
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))({
+      sessionId: 's',
+      frames: frames.map((frame) => ({
+        index: frame.frameIndex,
+        jpeg: Uint8Array.from([frame.frameIndex]),
+      })),
+    });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+    expect(stream.wasCancelled()).toBe(true);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('enforces the 256 KiB cap after [DONE] regardless of chunk boundaries', async () => {
+    const prefix = fiveFrameDonePrefix();
+    const tail = `: ${'x'.repeat(262_000)}\n\n`;
+    const body = prefix + tail;
+
+    expect(Buffer.byteLength(body)).toBeGreaterThan(256 * 1024);
+
+    const single = chunkedSseResponse([body]);
+    const singleClient = recordingFetch(async () => single);
+    const singleResult = await createOpenCodeGoOcrClient(config(singleClient.fetchImpl))(
+      fiveFrameInput(),
+    );
+    expect(singleResult).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+
+    const split = chunkedSseResponse([prefix, tail]);
+    const splitClient = recordingFetch(async () => split);
+    const splitResult = await createOpenCodeGoOcrClient(config(splitClient.fetchImpl))(
+      fiveFrameInput(),
+    );
+    expect(splitResult).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
   });
 
   it('rejects refusals, truncation, fenced JSON, and trailing prose', async () => {

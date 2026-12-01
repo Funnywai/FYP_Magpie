@@ -1,9 +1,9 @@
 /**
- * OpenCode Go (DeepSeek V4.1 Flash) OCR adapter.
+ * OpenCode Go OCR adapter for the configured vision model.
  *
- * One chat-completions POST per item: a fixed OCR instruction plus each
- * selected frame as a data URL. Structured output is constrained by a strict
- * JSON Schema and revalidated with Zod before use. There is no text-only
+ * One streamed chat-completions POST per item: a fixed OCR instruction plus each
+ * selected frame as a data URL. SSE text deltas are accumulated before the
+ * strict JSON Schema response is revalidated with Zod. There is no text-only
  * fallback, JSON repair, or secondary provider.
  */
 
@@ -139,7 +139,8 @@ function buildRequestBody(input: OcrRecognizeInput, model: string): string {
 
   return JSON.stringify({
     model,
-    stream: false,
+    stream: true,
+    stream_options: { include_usage: true },
     messages: [
       { role: 'system', content: OCR_INSTRUCTION },
       { role: 'user', content },
@@ -157,45 +158,160 @@ function buildRequestBody(input: OcrRecognizeInput, model: string): string {
 
 type CompletionParse = { ok: true; content: string } | { ok: false; detail: OcrFailureDetail };
 
-function parseCompletion(text: string): CompletionParse {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return { ok: false, detail: 'malformed' };
+interface SseState {
+  content: string;
+  contentBytes: number;
+  sawDone: boolean;
+}
+
+interface SseEventFields {
+  event: string | null;
+  data: string | null;
+}
+
+function parseSseEvent(raw: string): SseEventFields {
+  let event: string | null = null;
+  const dataLines: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.startsWith('event:')) {
+      event = line.slice(6).replace(/^ /, '');
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
+  }
+  return {
+    event,
+    data: dataLines.length === 0 ? null : dataLines.join('\n').trim(),
+  };
+}
+
+function applySseData(data: string, state: SseState): OcrFailureDetail | null {
+  if (data === '[DONE]') {
+    state.sawDone = true;
+    return null;
   }
 
-  if (typeof parsed !== 'object' || parsed === null) {
-    return { ok: false, detail: 'malformed' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    return 'malformed';
+  }
+  if (typeof parsed !== 'object' || parsed === null) return 'malformed';
+
+  const streamError = (parsed as { error?: unknown }).error;
+  if (streamError !== undefined) {
+    return classifyErrorBody(
+      typeof streamError === 'string' ? streamError : JSON.stringify(streamError),
+    );
   }
 
   const choices = (parsed as { choices?: unknown }).choices;
-  if (!Array.isArray(choices) || choices.length === 0) {
-    return { ok: false, detail: 'malformed' };
-  }
+  if (!Array.isArray(choices)) return 'malformed';
+  if (choices.length === 0) return null;
 
   const choice: unknown = choices[0];
-  if (typeof choice !== 'object' || choice === null) {
-    return { ok: false, detail: 'malformed' };
-  }
+  if (typeof choice !== 'object' || choice === null) return 'malformed';
 
   const finishReason = (choice as { finish_reason?: unknown }).finish_reason;
-  if (finishReason === 'refusal' || finishReason === 'content_filter') {
-    return { ok: false, detail: 'refusal' };
-  }
-  if (finishReason === 'length') return { ok: false, detail: 'truncated' };
-
-  const message = (choice as { message?: unknown }).message;
-  if (typeof message !== 'object' || message === null) {
-    return { ok: false, detail: 'malformed' };
+  if (typeof finishReason === 'string') {
+    if (finishReason === 'refusal' || finishReason === 'content_filter') return 'refusal';
+    if (finishReason === 'length') return 'truncated';
   }
 
-  const content = (message as { content?: unknown }).content;
-  if (typeof content !== 'string' || content.trim() === '') {
-    return { ok: false, detail: 'malformed' };
-  }
+  const delta = (choice as { delta?: unknown }).delta;
+  if (delta === undefined || delta === null) return null;
+  if (typeof delta !== 'object') return 'malformed';
 
+  const content = (delta as { content?: unknown }).content;
+  if (content === undefined || content === null) return null;
+  if (typeof content !== 'string') return 'malformed';
+
+  if (state.sawDone) return null;
+  state.content += content;
+  state.contentBytes += Buffer.byteLength(content);
+  return state.contentBytes > OCR_MAX_RESPONSE_BYTES ? 'malformed' : null;
+}
+
+function finalizeSse(state: SseState): CompletionParse {
+  const content = state.content.trim();
+  if (content === '') return { ok: false, detail: 'malformed' };
+  if (!state.sawDone) return { ok: false, detail: 'malformed' };
+  if (content.startsWith('```')) return { ok: false, detail: 'malformed' };
   return { ok: true, content };
+}
+
+async function readSseCompletion(
+  response: Response,
+  capAbort: AbortController,
+): Promise<CompletionParse> {
+  if (response.body === null) return { ok: false, detail: 'malformed' };
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const state: SseState = { content: '', contentBytes: 0, sawDone: false };
+  let buffer = '';
+  let receivedBytes = 0;
+
+  const consume = (event: string): CompletionParse | null => {
+    const fields = parseSseEvent(event);
+    if (fields.event === 'error') {
+      return {
+        ok: false,
+        detail:
+          fields.data === null || fields.data === '' ? 'malformed' : classifyErrorBody(fields.data),
+      };
+    }
+    if (fields.data === null || fields.data === '') return null;
+    const detail = applySseData(fields.data, state);
+    if (detail !== null) return { ok: false, detail };
+    // [DONE] only marks the SSE terminator. Keep reading until the HTTP body
+    // ends normally so trailing errors, oversized tails, and disconnects fail.
+    return null;
+  };
+
+  try {
+    for (;;) {
+      const read = await reader.read();
+      if (read.done) break;
+
+      receivedBytes += read.value.byteLength;
+      if (receivedBytes > OCR_MAX_RESPONSE_BYTES) {
+        capAbort.abort(new OcrResponseTooLargeError());
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, detail: 'malformed' };
+      }
+
+      buffer += decoder.decode(read.value, { stream: true });
+      const events = buffer.split(/\r?\n\r?\n/);
+      buffer = events.pop() ?? '';
+      for (const event of events) {
+        const completion = consume(event);
+        if (completion !== null) {
+          await reader.cancel().catch(() => undefined);
+          return completion;
+        }
+      }
+
+      if (Buffer.byteLength(buffer) > OCR_MAX_RESPONSE_BYTES) {
+        capAbort.abort(new OcrResponseTooLargeError());
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, detail: 'malformed' };
+      }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim() !== '') {
+      await reader.cancel().catch(() => undefined);
+      return { ok: false, detail: 'malformed' };
+    }
+    return finalizeSse(state);
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 function normalizeOcrText(text: string): string {
@@ -245,14 +361,13 @@ export function createOpenCodeGoOcrClient(
     const status = response.status;
 
     if (status === 200) {
-      let body: string;
+      let completion: CompletionParse;
       try {
-        body = await readCappedText(response, capAbort);
+        completion = await readSseCompletion(response, capAbort);
       } catch (error) {
         return readFailure(error, capAbort);
       }
 
-      const completion = parseCompletion(body);
       if (!completion.ok) return failure(completion.detail);
 
       const content = completion.content.trim();

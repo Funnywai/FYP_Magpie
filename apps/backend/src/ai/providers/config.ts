@@ -1,8 +1,10 @@
 export type InstagramMediaPolicy = 'video_first' | 'never';
 
+const OCR_MODEL_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._:/@+-]*[A-Za-z0-9])?$/;
+
 export interface OcrProviderConfig {
   provider: 'opencode-go';
-  model: 'deepseek-v4.1-flash';
+  model: string;
   apiKey: string | null;
 }
 
@@ -25,9 +27,12 @@ export function readOcrProviderConfig(env: NodeJS.ProcessEnv = process.env): Ocr
     throw new Error('OCR_PROVIDER must be opencode-go');
   }
 
-  const model = env.OCR_MODEL?.trim() || 'deepseek-v4.1-flash';
-  if (model !== 'deepseek-v4.1-flash') {
-    throw new Error('OCR_MODEL must be deepseek-v4.1-flash');
+  const model = env.OCR_MODEL?.trim();
+  if (!model) {
+    throw new Error('OCR_MODEL is required');
+  }
+  if (!OCR_MODEL_PATTERN.test(model)) {
+    throw new Error('OCR_MODEL must be a valid model id');
   }
 
   return { provider, model, apiKey: env.OPENCODE_GO_API_KEY?.trim() || null };
