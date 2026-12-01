@@ -134,29 +134,53 @@ function isTerminal(status: SavedItem['status']): boolean {
   return status === 'done' || status === 'failed' || status === 'needs_media';
 }
 
+/** Pipeline order used only to break an exact timestamp tie; terminal states outrank in-flight ones. */
+function statusRank(status: SavedItem['status']): number {
+  if (isTerminal(status)) return 2;
+  return status === 'processing' ? 1 : 0;
+}
+
 /**
- * The incoming row wins only when it is strictly newer, or when timestamps tie
- * and it carries the terminal state. Otherwise a stale list read can replace a
- * terminal tracker snapshot and clear its status_reason.
+ * The incoming row wins when it is strictly newer. On an exact tie, keep the
+ * more advanced status so a stale list read cannot turn processing back into
+ * queued or clear a terminal reason.
  */
 function shouldKeepExisting(existing: Item, saved: SavedItem): boolean {
   const order = compareTimestamps(saved.updatedAt, existing.updatedAt);
   if (order === null) return false;
   if (order !== 0) return order < 0;
-  return isTerminal(existing.status) && !isTerminal(saved.status);
+  return statusRank(existing.status) > statusRank(saved.status);
+}
+
+/**
+ * The list response decides which ids are on the page; this picks the version
+ * to show for one of those ids. A tracker snapshot can already be newer than a
+ * row that is only now entering the page.
+ */
+function freshestSaved(listRow: SavedItem, known: SavedItem | undefined): SavedItem {
+  if (!known) return listRow;
+  const order = compareTimestamps(known.updatedAt, listRow.updatedAt);
+  if (order !== null && order !== 0) return order > 0 ? known : listRow;
+  return statusRank(known.status) >= statusRank(listRow.status) ? known : listRow;
 }
 
 /**
  * A list response can be older than a tracker row that already landed. Keep the
- * newer local row, merge the server-derived one otherwise, and drop rows the
- * response no longer contains.
+ * newer version for each id the response contains, merge local-only state, and
+ * drop rows the response no longer contains. Page membership, order, and
+ * hasMore always come from the list response.
  */
-export function reconcileListItems(current: readonly Item[], savedItems: readonly SavedItem[]): Item[] {
+export function reconcileListItems(
+  current: readonly Item[],
+  savedItems: readonly SavedItem[],
+  knownSnapshots: ReadonlyMap<string, SavedItem> = new Map(),
+): Item[] {
   const byId = new Map(current.map((item): [string, Item] => [item.id, item]));
   return savedItems.map((saved) => {
+    const chosen = freshestSaved(saved, knownSnapshots.get(saved.id));
     const existing = byId.get(saved.id);
-    if (!existing) return toUiItem(saved);
-    if (shouldKeepExisting(existing, saved)) return existing;
-    return withLocalState(toUiItem(saved), existing);
+    if (!existing) return toUiItem(chosen);
+    if (shouldKeepExisting(existing, chosen)) return existing;
+    return withLocalState(toUiItem(chosen), existing);
   });
 }

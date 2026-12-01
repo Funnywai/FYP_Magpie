@@ -338,6 +338,85 @@ describe('timestamp reconciliation', () => {
   });
 });
 
+describe('first page entry with a known tracker snapshot', () => {
+  function queued(updatedAt: string): SavedItem {
+    return { ...saved, id: 'new-id', sourceUrl: 'https://example.com/new', status: 'queued', statusReason: null, updatedAt };
+  }
+
+  it('uses a newer tracker snapshot for an id that enters the page for the first time', () => {
+    const known = new Map<string, SavedItem>([
+      [
+        'new-id',
+        { ...saved, id: 'new-id', sourceUrl: 'https://example.com/new', status: 'failed', statusReason: 'The link is dead.', updatedAt: SAME_MILLISECOND_LATER },
+      ],
+    ]);
+
+    const next = reconcileListItems([], [queued(TIE)], known);
+
+    expect(next).toHaveLength(1);
+    expect(next[0]).toMatchObject({
+      id: 'new-id',
+      status: 'failed',
+      updatedAt: SAME_MILLISECOND_LATER,
+      failure: { reason: { en: 'The link is dead.' } },
+    });
+  });
+
+  it('uses the tracker snapshot on an exact timestamp tie', () => {
+    const known = new Map<string, SavedItem>([
+      ['new-id', { ...saved, id: 'new-id', sourceUrl: 'https://example.com/new', status: 'failed', statusReason: 'The link is dead.', updatedAt: TIE }],
+    ]);
+
+    const next = reconcileListItems([], [queued(TIE)], known);
+
+    expect(next[0]?.status).toBe('failed');
+    expect(next[0]?.failure?.reason.en).toBe('The link is dead.');
+  });
+
+  it('keeps a clearly newer list row over the known snapshot', () => {
+    const known = new Map<string, SavedItem>([
+      ['new-id', { ...saved, id: 'new-id', sourceUrl: 'https://example.com/new', status: 'failed', statusReason: 'Old reason.', updatedAt: TIE }],
+    ]);
+
+    const next = reconcileListItems([], [{ ...saved, id: 'new-id', sourceUrl: 'https://example.com/new', status: 'done', updatedAt: CLEARLY_LATER }], known);
+
+    expect(next[0]?.status).toBe('done');
+    expect(next[0]?.failure).toBeUndefined();
+  });
+
+  it('never inserts a known snapshot that is not on the page', () => {
+    const offPage: SavedItem = {
+      ...saved,
+      id: 'off-page',
+      status: 'failed',
+      statusReason: 'The link is dead.',
+      updatedAt: TIE,
+    };
+    const known = new Map<string, SavedItem>([['off-page', offPage]]);
+
+    expect(reconcileListItems([], [], known)).toEqual([]);
+  });
+
+  it('does not turn processing back into queued on an exact timestamp tie', () => {
+    const next = reconcileListItems(
+      [toUiItem({ ...saved, status: 'processing', updatedAt: TIE })],
+      [{ ...saved, status: 'queued', statusReason: null, updatedAt: TIE }],
+    );
+
+    expect(next[0]?.status).toBe('processing');
+  });
+
+  it('uses a processing snapshot over a first-page queued row on an exact tie', () => {
+    const known = new Map<string, SavedItem>([
+      ['new-id', { ...saved, id: 'new-id', sourceUrl: 'https://example.com/new', status: 'processing', updatedAt: TIE }],
+    ]);
+
+    const next = reconcileListItems([], [queued(TIE)], known);
+
+    expect(next[0]?.status).toBe('processing');
+  });
+});
+
 describe('mergeTrackedItem', () => {
   it('updates a row already on the server page without moving it', () => {
     const first = toUiItem(saved);
@@ -351,6 +430,14 @@ describe('mergeTrackedItem', () => {
     expect(next.map((item) => item.id)).toEqual([saved.id, 'second']);
     expect(next[0]).toMatchObject({ id: saved.id, status: 'processing', title: 'Tracked' });
     expect(next[1]).toBe(second);
+  });
+
+  it('does not turn an existing processing row back into queued on an exact tie', () => {
+    const existing = toUiItem({ ...saved, status: 'processing', updatedAt: TIE });
+
+    const next = mergeTrackedItem([existing], { ...saved, status: 'queued', statusReason: null, updatedAt: TIE });
+
+    expect(next[0]?.status).toBe('processing');
   });
 
   it('never inserts a tracked item that is no longer on the server page', () => {

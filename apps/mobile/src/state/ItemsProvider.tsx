@@ -38,6 +38,9 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
   const [demo, setDemo] = useState<DemoState>('ready');
   const requestGate = useRef(createLatestRequestGate()).current;
   const controllerRef = useRef<AbortController | null>(null);
+  // A tracker snapshot can arrive before the item enters page one; keep it for
+  // the next list merge even though the visible list does not insert it.
+  const trackedSnapshotsRef = useRef(new Map<string, SavedItem>());
 
   // The single list writer: every load is owned here, and a newer request or an
   // unmount cancels the previous one so a late response can never win.
@@ -48,6 +51,7 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
     controllerRef.current = controller;
 
     if (status !== 'signedIn') {
+      trackedSnapshotsRef.current.clear();
       setItems([]);
       setError(false);
       setLoading(false);
@@ -61,7 +65,7 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
     try {
       const response = await listItems(controller.signal);
       if (!requestGate.isCurrent(id) || controller.signal.aborted) return false;
-      setItems((current) => reconcileListItems(current, response.items));
+      setItems((current) => reconcileListItems(current, response.items, trackedSnapshotsRef.current));
       setHasLoaded(true);
       setHasMore(response.hasMore);
       return true;
@@ -90,6 +94,7 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const applyTrackedItem = useCallback((saved: SavedItem) => {
+    trackedSnapshotsRef.current.set(saved.id, saved);
     setItems((current) => mergeTrackedItem(current, saved));
   }, []);
 
