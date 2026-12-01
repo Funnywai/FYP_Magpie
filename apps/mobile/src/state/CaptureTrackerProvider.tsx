@@ -35,13 +35,13 @@ const CaptureTrackerContext = createContext<CaptureTrackerContextValue | null>(n
 
 export function CaptureTrackerProvider({ children }: { children: ReactNode }) {
   const { status } = useAuth();
-  const { items, reload, upsertItem } = useItems();
+  const { items, reload, applyTrackedItem } = useItems();
   const trackerRef = useRef<CaptureTracker | null>(null);
 
   if (trackerRef.current === null) {
     trackerRef.current = new CaptureTracker({
       read: getItemDetail,
-      onSnapshot: (snapshot) => upsertItem(snapshot.item),
+      onSnapshot: (snapshot) => applyTrackedItem(snapshot.item),
       onRemoved: () => {
         void reload();
       },

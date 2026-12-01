@@ -86,21 +86,64 @@ export function upsertUiItem(items: readonly Item[], saved: SavedItem): Item[] {
   const next = toUiItem(saved);
   const existing = items.find((item) => item.id === saved.id);
   if (!existing) return [next, ...items];
-  if (isNewer(existing.updatedAt, saved.updatedAt)) return [...items];
+  if (shouldKeepExisting(existing, saved)) return [...items];
   return items.map((item) => (item.id === saved.id ? withLocalState(next, item) : item));
 }
 
-function toMillis(value: string | undefined): number | null {
-  if (!value) return null;
-  const millis = Date.parse(value);
-  return Number.isNaN(millis) ? null : millis;
+/**
+ * A tracker snapshot may only refresh a row the server page already contains.
+ * Inserting one here would push an item that fell off page one back to the top
+ * and break the server's 20-row order and hasMore.
+ */
+export function mergeTrackedItem(items: readonly Item[], saved: SavedItem): Item[] {
+  const existing = items.find((item) => item.id === saved.id);
+  if (!existing || shouldKeepExisting(existing, saved)) return [...items];
+  const next = toUiItem(saved);
+  return items.map((item) => (item.id === saved.id ? withLocalState(next, item) : item));
 }
 
-/** True only when both timestamps parse and `candidate` is strictly newer. */
-function isNewer(candidate: string | undefined, baseline: string | undefined): boolean {
-  const candidateMillis = toMillis(candidate);
-  const baselineMillis = toMillis(baseline);
-  return candidateMillis !== null && baselineMillis !== null && candidateMillis > baselineMillis;
+type Timestamp = { readonly millis: number; readonly fraction: string };
+
+const TIMESTAMP_PARTS = /^(.*?)(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})$/;
+
+/**
+ * PostgREST emits microsecond timestamps while `Date.parse` truncates the
+ * fraction to milliseconds. Keep the fraction so a stale row in the same
+ * millisecond cannot look equal to the tracker's later snapshot.
+ */
+function toTimestamp(value: string | undefined): Timestamp | null {
+  if (!value) return null;
+  const match = TIMESTAMP_PARTS.exec(value);
+  if (!match) return null;
+  const millis = Date.parse(`${match[1]}${match[3]}`);
+  if (Number.isNaN(millis)) return null;
+  return { millis, fraction: (match[2] ?? '').padEnd(6, '0').slice(0, 6) };
+}
+
+/** Positive when `candidate` is newer, negative when older, 0 when equal; null when incomparable. */
+function compareTimestamps(candidate: string | undefined, baseline: string | undefined): number | null {
+  const left = toTimestamp(candidate);
+  const right = toTimestamp(baseline);
+  if (!left || !right) return null;
+  if (left.millis !== right.millis) return left.millis > right.millis ? 1 : -1;
+  if (left.fraction === right.fraction) return 0;
+  return left.fraction > right.fraction ? 1 : -1;
+}
+
+function isTerminal(status: SavedItem['status']): boolean {
+  return status === 'done' || status === 'failed' || status === 'needs_media';
+}
+
+/**
+ * The incoming row wins only when it is strictly newer, or when timestamps tie
+ * and it carries the terminal state. Otherwise a stale list read can replace a
+ * terminal tracker snapshot and clear its status_reason.
+ */
+function shouldKeepExisting(existing: Item, saved: SavedItem): boolean {
+  const order = compareTimestamps(saved.updatedAt, existing.updatedAt);
+  if (order === null) return false;
+  if (order !== 0) return order < 0;
+  return isTerminal(existing.status) && !isTerminal(saved.status);
 }
 
 /**
@@ -111,10 +154,9 @@ function isNewer(candidate: string | undefined, baseline: string | undefined): b
 export function reconcileListItems(current: readonly Item[], savedItems: readonly SavedItem[]): Item[] {
   const byId = new Map(current.map((item): [string, Item] => [item.id, item]));
   return savedItems.map((saved) => {
-    const next = toUiItem(saved);
     const existing = byId.get(saved.id);
-    if (!existing) return next;
-    if (isNewer(existing.updatedAt, saved.updatedAt)) return existing;
-    return withLocalState(next, existing);
+    if (!existing) return toUiItem(saved);
+    if (shouldKeepExisting(existing, saved)) return existing;
+    return withLocalState(toUiItem(saved), existing);
   });
 }

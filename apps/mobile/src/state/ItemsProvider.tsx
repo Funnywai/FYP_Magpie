@@ -5,7 +5,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useAuth } from '../auth/AuthProvider';
 import { listItems } from '../lib/api';
 import type { Item } from '../mocks/items';
-import { reconcileListItems, upsertUiItem } from './item-mapper';
+import { mergeTrackedItem, reconcileListItems } from './item-mapper';
 import { createLatestRequestGate } from './latest-request';
 
 /** Which UI state the demo screens should currently show (reviewable from Settings). */
@@ -21,7 +21,7 @@ type ItemsApi = {
   setDemo: (next: DemoState) => void;
   /** Resolves true only when this request's result became the current list. */
   reload: () => Promise<boolean>;
-  upsertItem: (saved: SavedItem) => void;
+  applyTrackedItem: (saved: SavedItem) => void;
   react: (id: string, reaction: 'like' | 'dislike') => void;
   toggleSave: (id: string) => void;
 };
@@ -89,8 +89,8 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
     setItems((all) => all.map((it) => (it.id === id ? fn(it) : it)));
   }, []);
 
-  const upsertItem = useCallback((saved: SavedItem) => {
-    setItems((current) => upsertUiItem(current, saved));
+  const applyTrackedItem = useCallback((saved: SavedItem) => {
+    setItems((current) => mergeTrackedItem(current, saved));
   }, []);
 
   // Memoised so consumers only re-render when items or the demo state change.
@@ -104,12 +104,12 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
       demo,
       setDemo,
       reload,
-      upsertItem,
+      applyTrackedItem,
       // Pressing the active reaction again clears it.
       react: (id, reaction) => patch(id, (it) => ({ ...it, reaction: it.reaction === reaction ? undefined : reaction })),
       toggleSave: (id) => patch(id, (it) => ({ ...it, saved: !it.saved })),
     }),
-    [items, loading, error, hasLoaded, hasMore, demo, reload, upsertItem, patch],
+    [items, loading, error, hasLoaded, hasMore, demo, reload, applyTrackedItem, patch],
   );
 
   return <ItemsContext.Provider value={api}>{children}</ItemsContext.Provider>;

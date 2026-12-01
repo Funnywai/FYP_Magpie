@@ -156,6 +156,50 @@ describe('CaptureTracker', () => {
     expect(tracker.get(ID_A).snapshot?.item.status).toBe('done');
   });
 
+  it('notifies subscribers when a read fails so the detail can offer recovery', async () => {
+    const read = vi
+      .fn<(id: string, signal: AbortSignal) => Promise<ItemDetailResponse>>()
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValueOnce(snapshot('processing'));
+    const { tracker } = makeTracker(read, { backoffMs: [5_000] });
+    const listener = vi.fn();
+    const unsubscribe = tracker.subscribe(ID_A, listener);
+
+    tracker.setActive(true);
+    tracker.track(ID_A);
+    listener.mockClear();
+    await vi.advanceTimersByTimeAsync(0);
+    unsubscribe();
+
+    expect(listener).toHaveBeenCalled();
+    expect(tracker.get(ID_A).failures).toBe(1);
+    expect(tracker.get(ID_A).pending).toBe(true);
+  });
+
+  it('ignores a read that resolves after the tracker aborts it', async () => {
+    let resolveRead: (value: ItemDetailResponse) => void = () => undefined;
+    const read = vi.fn(
+      () =>
+        new Promise<ItemDetailResponse>((resolve) => {
+          // Deliberately ignores the abort signal, like a response already in flight.
+          resolveRead = resolve;
+        }),
+    );
+    const { tracker, snapshots } = makeTracker(read);
+
+    tracker.setActive(true);
+    tracker.track(ID_A);
+    await vi.advanceTimersByTimeAsync(0);
+    tracker.setActive(false);
+
+    resolveRead(snapshot('processing'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(snapshots).toHaveLength(0);
+    expect(tracker.get(ID_A).snapshot).toBeNull();
+    expect(tracker.get(ID_A).pending).toBe(true);
+  });
+
   it('marks an item removed on 404 and does not keep polling it', async () => {
     const read = vi
       .fn<(id: string, signal: AbortSignal) => Promise<ItemDetailResponse>>()

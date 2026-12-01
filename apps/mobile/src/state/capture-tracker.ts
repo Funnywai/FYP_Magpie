@@ -210,6 +210,7 @@ export class CaptureTracker {
           entry.failures += 1;
           const index = Math.min(entry.failures - 1, this.backoffMs.length - 1);
           entry.nextAt = this.now() + (this.backoffMs[index] ?? this.intervalMs);
+          this.notify(itemId);
         }
       }),
     );

@@ -3,10 +3,13 @@ import { describe, expect, it } from 'vitest';
 
 import { strings } from '../i18n/strings';
 import type { Item } from '../mocks/items';
-import { reconcileListItems, toUiItem, upsertUiItem } from './item-mapper';
+import { mergeTrackedItem, reconcileListItems, toUiItem, upsertUiItem } from './item-mapper';
 
 const NEWER = '2026-11-11T00:00:00.000Z';
 const OLDER = '2026-11-09T00:00:00.000Z';
+const TIE = '2026-12-01T12:00:00.123100+00:00';
+const SAME_MILLISECOND_LATER = '2026-12-01T12:00:00.123900+00:00';
+const CLEARLY_LATER = '2026-12-01T12:00:01.000000+00:00';
 
 const saved: SavedItem = {
   id: 'item-1',
@@ -123,7 +126,7 @@ describe('upsertUiItem', () => {
     const input = [first, second];
     const before = structuredClone(input);
 
-    const next = upsertUiItem(input, { ...saved, status: 'processing', title: 'Updated' });
+    const next = upsertUiItem(input, { ...saved, status: 'processing', title: 'Updated', updatedAt: NEWER });
 
     expect(next).toHaveLength(2);
     expect(next[0]?.id).toBe(first.id);
@@ -156,7 +159,7 @@ describe('upsertUiItem', () => {
       transcript: [{ at: '0:03', lang: 'yue', text: '載入嘅字幕' }],
     };
 
-    const next = upsertUiItem([local], { ...saved, status: 'processing', title: 'Updated' });
+    const next = upsertUiItem([local], { ...saved, status: 'processing', title: 'Updated', updatedAt: NEWER });
 
     expect(next[0]).toMatchObject({
       id: saved.id,
@@ -270,5 +273,95 @@ describe('reconcileListItems', () => {
 
     expect(next[0]?.status).toBe('done');
     expect(next[0]?.failure).toBeUndefined();
+  });
+});
+
+describe('timestamp reconciliation', () => {
+  function terminal(reason: string, updatedAt: string) {
+    return toUiItem({ ...saved, status: 'failed', statusReason: reason, updatedAt });
+  }
+
+  function processing(updatedAt: string): SavedItem {
+    return { ...saved, status: 'processing', statusReason: null, updatedAt };
+  }
+
+  it('keeps a terminal snapshot and its reason when the list row has the exact same timestamp', () => {
+    const next = reconcileListItems([terminal('The link is dead.', TIE)], [processing(TIE)]);
+
+    expect(next[0]?.status).toBe('failed');
+    expect(next[0]?.updatedAt).toBe(TIE);
+    expect(next[0]?.failure?.reason.en).toBe('The link is dead.');
+  });
+
+  it('keeps a terminal snapshot when the list row is in the same millisecond but an earlier microsecond', () => {
+    const next = reconcileListItems(
+      [terminal('The link is dead.', SAME_MILLISECOND_LATER)],
+      [processing(TIE)],
+    );
+
+    expect(next[0]?.status).toBe('failed');
+    expect(next[0]?.updatedAt).toBe(SAME_MILLISECOND_LATER);
+    expect(next[0]?.failure?.reason.en).toBe('The link is dead.');
+  });
+
+  it('lets a clearly newer list row win with its own terminal reason', () => {
+    const next = reconcileListItems(
+      [toUiItem(processing(TIE))],
+      [{ ...saved, status: 'failed', statusReason: 'New reason.', updatedAt: CLEARLY_LATER }],
+    );
+
+    expect(next[0]?.status).toBe('failed');
+    expect(next[0]?.updatedAt).toBe(CLEARLY_LATER);
+    expect(next[0]?.failure?.reason.en).toBe('New reason.');
+  });
+
+  it('keeps a terminal upsert when the incoming row is only a stale processing copy', () => {
+    const next = upsertUiItem(
+      [terminal('The link is dead.', SAME_MILLISECOND_LATER)],
+      processing(TIE),
+    );
+
+    expect(next[0]?.status).toBe('failed');
+    expect(next[0]?.failure?.reason.en).toBe('The link is dead.');
+  });
+
+  it('lets a terminal upsert replace a processing row with the exact same timestamp', () => {
+    const next = upsertUiItem([toUiItem(processing(TIE))], {
+      ...saved,
+      status: 'failed',
+      statusReason: 'Now failed.',
+      updatedAt: TIE,
+    });
+
+    expect(next[0]?.status).toBe('failed');
+    expect(next[0]?.failure?.reason.en).toBe('Now failed.');
+  });
+});
+
+describe('mergeTrackedItem', () => {
+  it('updates a row already on the server page without moving it', () => {
+    const first = toUiItem(saved);
+    const second = toUiItem({ ...saved, id: 'second', sourceUrl: 'https://example.com/second' });
+
+    const next = mergeTrackedItem(
+      [first, second],
+      { ...saved, status: 'processing', title: 'Tracked', updatedAt: NEWER },
+    );
+
+    expect(next.map((item) => item.id)).toEqual([saved.id, 'second']);
+    expect(next[0]).toMatchObject({ id: saved.id, status: 'processing', title: 'Tracked' });
+    expect(next[1]).toBe(second);
+  });
+
+  it('never inserts a tracked item that is no longer on the server page', () => {
+    const page = Array.from({ length: 20 }, (_, index) =>
+      toUiItem({ ...saved, id: `page-${index}`, sourceUrl: `https://example.com/${index}` }),
+    );
+
+    const next = mergeTrackedItem(page, { ...saved, id: 'old-pending', status: 'processing' });
+
+    expect(next).toHaveLength(20);
+    expect(next.map((item) => item.id)).toEqual(page.map((item) => item.id));
+    expect(next[0]).toBe(page[0]);
   });
 });
