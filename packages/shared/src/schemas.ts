@@ -61,6 +61,8 @@ export type ExtractedFieldOutput = z.infer<typeof extractedFieldSchema>;
  * the trimmed original URL, not a normalized rewrite.
  */
 export const captureRequestSchema = z.object({
+  /** Optional for URL-only callers; the mobile client always persists one. */
+  submissionId: uuidSchema.optional(),
   url: z
     .string()
     .trim()

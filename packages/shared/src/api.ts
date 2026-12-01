@@ -34,9 +34,11 @@ export interface HealthResponse {
   status: 'ok';
 }
 
-/** POST /api/capture — request carries only the shared URL. */
+/** POST /api/capture — the URL plus an optional client-persisted submission id. */
 export interface CaptureRequest {
   url: string;
+  /** Same value for the same logical save; omitted by legacy URL-only callers. */
+  submissionId?: string;
 }
 
 /** POST /api/capture — returns immediately; client polls GET /items/:id. */

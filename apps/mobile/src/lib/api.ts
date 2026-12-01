@@ -3,6 +3,7 @@ import {
   captureResponseSchema,
   itemDetailResponseSchema,
   savedItemSchema,
+  uuidSchema,
   type ApiErrorCode,
   type CaptureRequest,
   type CaptureResponse,
@@ -308,4 +309,40 @@ export async function getItemDetail(
 ): Promise<ItemDetailResponse> {
   const body = await apiFetch<unknown>(`/api/items/${encodeURIComponent(id)}`, { signal });
   return parseSuccess(itemDetailResponseSchema, body);
+}
+
+const THUMBNAIL_TTL_SECONDS = 300;
+
+/**
+ * Mint a short-lived URL for the owner's committed private thumbnail. The key
+ * is canonical, never supplied by the server row; the Storage RLS policy
+ * refuses anything without a committed manifest.
+ */
+export async function getItemThumbnailUrl(
+  itemId: Uuid,
+  ownerId: Uuid,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  if (!uuidSchema.safeParse(itemId).success || !uuidSchema.safeParse(ownerId).success) {
+    return null;
+  }
+
+  throwIfAborted(signal);
+  const session = await currentSession(signal);
+  throwIfAborted(signal);
+  if (!session || session.user.id !== ownerId) return null;
+
+  try {
+    const result = await raceAbort(
+      supabase.storage
+        .from('capture-media')
+        .createSignedUrl(`${ownerId}/${itemId}/thumbnail.jpg`, THUMBNAIL_TTL_SECONDS),
+      signal,
+    );
+    if (result.error || !result.data?.signedUrl) return null;
+    return result.data.signedUrl;
+  } catch (error) {
+    if (isAbort(error, signal)) throw error;
+    return null;
+  }
 }

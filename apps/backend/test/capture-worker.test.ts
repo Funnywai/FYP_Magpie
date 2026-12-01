@@ -1,3 +1,6 @@
+import { lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { Readable } from 'node:stream';
 
 import {
@@ -20,6 +23,7 @@ import type {
   PinnedTransportResponse,
 } from '../src/capture/instagram-embed.js';
 import {
+  CaptureCleanupPending,
   createCaptureWorker,
   defaultRunCapture,
   type CaptureCheckpoint,
@@ -1852,6 +1856,120 @@ describe('stop', () => {
       expect(store.row('b').status).toBe('queued');
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('cleanup obligations', () => {
+  const ITEM_ID = '77777777-7777-4777-8777-777777777777';
+
+  async function isMissing(target: string): Promise<boolean> {
+    try {
+      await lstat(target);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+
+  async function makeAttemptDirectory(): Promise<{ root: string; directory: string }> {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'magpie-worker-cleanup-'));
+    const directory = path.join(root, ITEM_ID);
+    await mkdir(directory, { mode: 0o700 });
+    await writeFile(path.join(directory, 'source.video'), 'transient');
+    return { root, directory };
+  }
+
+  it('retries a one-shot removal failure and writes done only after the attempt is gone', async () => {
+    const { root, directory } = await makeAttemptDirectory();
+    let attempts = 0;
+    let runs = 0;
+
+    const cleanup = async (target: string): Promise<void> => {
+      attempts += 1;
+      expect(target).toBe(directory);
+      if (attempts === 1) throw new Error('rm busy');
+      await rm(target, { recursive: true, force: true });
+    };
+
+    const runCapture: RunCapture = async (_item, checkpoint) => {
+      runs += 1;
+      await checkpoint({
+        completedSteps: ['caption'],
+        transcriptStatus: 'not_applicable',
+        caption: 'cleanup fixture',
+      });
+      throw new CaptureCleanupPending(directory, { kind: 'done', mode: 'caption_only_image' });
+    };
+
+    store.seed(makeRow({ id: ITEM_ID }));
+    const worker = createCaptureWorker({ store, runCapture, cleanup, intervalMs: 1_000_000 });
+
+    try {
+      worker.wake();
+      await worker.drain();
+
+      expect(runs).toBe(1);
+      expect(attempts).toBe(1);
+      expect(store.row(ITEM_ID).status).toBe('processing');
+      expect(store.finishCalls).toHaveLength(0);
+      expect(await isMissing(directory)).toBe(false);
+
+      await worker.drain();
+
+      expect(runs).toBe(1);
+      expect(attempts).toBe(2);
+      expect(store.row(ITEM_ID).status).toBe('done');
+      expect(store.finishCalls).toHaveLength(1);
+      expect(store.finishCalls[0]?.status).toBe('done');
+      expect(await isMissing(directory)).toBe(true);
+    } finally {
+      worker.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps retrying cleanup after a readable non-done terminal', async () => {
+    const { root, directory } = await makeAttemptDirectory();
+    let attempts = 0;
+    let runs = 0;
+
+    const cleanup = async (target: string): Promise<void> => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('rm busy');
+      await rm(target, { recursive: true, force: true });
+    };
+
+    const runCapture: RunCapture = async () => {
+      runs += 1;
+      throw new CaptureCleanupPending(directory, {
+        kind: 'needs_media',
+        failureReason: 'media_unavailable',
+        statusReason: 'The reel video was unavailable.',
+      });
+    };
+
+    store.seed(makeRow({ id: ITEM_ID }));
+    const worker = createCaptureWorker({ store, runCapture, cleanup, intervalMs: 1_000_000 });
+
+    try {
+      worker.wake();
+      await worker.drain();
+
+      expect(store.row(ITEM_ID).status).toBe('needs_media');
+      expect(store.row(ITEM_ID).statusReason).toBe('The reel video was unavailable.');
+      expect(attempts).toBe(1);
+      expect(await isMissing(directory)).toBe(false);
+
+      await worker.drain();
+
+      expect(runs).toBe(1);
+      expect(attempts).toBe(2);
+      expect(store.row(ITEM_ID).status).toBe('needs_media');
+      expect(await isMissing(directory)).toBe(true);
+    } finally {
+      worker.stop();
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

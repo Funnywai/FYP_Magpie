@@ -21,6 +21,7 @@ import {
   cleanupInstagramAttempt,
   downloadInstagramVideo,
   type InstagramDownloadFailureReason,
+  type InstagramDownloadResult,
 } from './instagram-download.js';
 import { withItemMediaLock } from './item-media-lock.js';
 import {
@@ -30,6 +31,7 @@ import {
   type MediaToolsFailureReason,
 } from './media-tools.js';
 import {
+  CaptureCleanupPending,
   ClaimLostError,
   CaptureStorageError,
   type CaptureCheckpoint,
@@ -198,13 +200,34 @@ export function createInstagramMediaRunner(deps: InstagramMediaDeps = {}): Insta
   const read = deps.readFile ?? ((filePath: string) => readFile(filePath));
 
   return async ({ item, videoUrl, checkpoint }) => {
-    const downloaded = await download({
-      url: videoUrl,
-      itemId: item.id,
-      ...(deps.tempRoot === undefined ? {} : { tempRoot: deps.tempRoot }),
-    });
+    let pendingDownloadCleanup: string | null = null;
+    let downloaded: InstagramDownloadResult;
+    try {
+      downloaded = await download(
+        {
+          url: videoUrl,
+          itemId: item.id,
+          ...(deps.tempRoot === undefined ? {} : { tempRoot: deps.tempRoot }),
+        },
+        {
+          onCleanupPending: (directory) => {
+            pendingDownloadCleanup = directory;
+          },
+        },
+      );
+    } catch (error) {
+      if (pendingDownloadCleanup !== null) {
+        throw new CaptureCleanupPending(pendingDownloadCleanup, null, { cause: error });
+      }
+      throw error;
+    }
+
     if (downloaded.kind === 'failed') {
-      return instagramMediaFailure(mapDownloadFailure(downloaded.reason));
+      const failure = instagramMediaFailure(mapDownloadFailure(downloaded.reason));
+      if (pendingDownloadCleanup !== null) {
+        throw new CaptureCleanupPending(pendingDownloadCleanup, failure);
+      }
+      return failure;
     }
 
     let outcome: CaptureOutcome | null = null;
@@ -419,8 +442,15 @@ export function createInstagramMediaRunner(deps: InstagramMediaDeps = {}): Insta
       );
     }
 
+    if (cleanupFailed) {
+      throw new CaptureCleanupPending(
+        downloaded.directory,
+        thrown === null ? outcome : null,
+        thrown === null ? undefined : { cause: thrown },
+      );
+    }
+
     if (thrown !== null) throw thrown;
-    if (cleanupFailed) return instagramMediaFailure('media_cleanup_failed');
     return outcome ?? instagramMediaFailure('media_interrupted');
   };
 }

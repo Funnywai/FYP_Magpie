@@ -19,12 +19,16 @@ import {
   type CaptureQueue,
 } from '../src/routes/capture.js';
 
-const { createUserClientMock, insertPayloadMock } = vi.hoisted(() => ({
+const { createServiceClientMock, createUserClientMock, rpcMock } = vi.hoisted(() => ({
+  createServiceClientMock: vi.fn(),
   createUserClientMock: vi.fn(),
-  insertPayloadMock: vi.fn(),
+  rpcMock: vi.fn(),
 }));
 
-vi.mock('../src/db/client.js', () => ({ createUserClient: createUserClientMock }));
+vi.mock('../src/db/client.js', () => ({
+  createServiceClient: createServiceClientMock,
+  createUserClient: createUserClientMock,
+}));
 
 const TOKEN = 'eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ1MSJ9.c2ln';
 const USER_ID = 'user-1';
@@ -65,6 +69,7 @@ function makeQueue(): QueueHarness {
 
 interface Recorder {
   input: NewCapture | null;
+  userId: string | null;
   reservedWhenCalled: boolean;
 }
 
@@ -75,12 +80,13 @@ interface SetupOptions {
 
 function setup(options: SetupOptions = {}) {
   const harness = makeQueue();
-  const recorder: Recorder = { input: null, reservedWhenCalled: false };
+  const recorder: Recorder = { input: null, userId: null, reservedWhenCalled: false };
 
-  const defaultInsert: CaptureDeps['insertCapture'] = async (_accessToken, input) => {
+  const defaultInsert: CaptureDeps['insertCapture'] = async (userId, input) => {
     recorder.input = input;
+    recorder.userId = userId;
     recorder.reservedWhenCalled = harness.isReserved(input.id);
-    return input.id;
+    return { itemId: input.id, created: true };
   };
 
   const app = new Hono<{ Bindings: CaptureBindings }>();
@@ -266,58 +272,74 @@ describe('normalizeInstagramUrl', () => {
 });
 
 describe('insertCaptureForUser', () => {
-  it('writes the fixed queued state and returns only the id', async () => {
-    const id = '550e8400-e29b-41d4-a716-446655440000';
-    const input: NewCapture = {
-      id,
-      userId: USER_ID,
-      sourceUrl: 'https://www.instagram.com/reel/abc123/?igsh=track',
-      sourcePlatform: 'instagram',
-    };
+  const id = '550e8400-e29b-41d4-a716-446655440000';
+  const submissionId = '650e8400-e29b-41d4-a716-446655440001';
+  const input: NewCapture = {
+    id,
+    sourceUrl: 'https://www.instagram.com/reel/abc123/?igsh=track',
+    sourcePlatform: 'instagram',
+    submissionId,
+  };
 
-    createUserClientMock.mockReturnValue({
-      from: () => ({
-        insert: (payload: { id: string }) => {
-          insertPayloadMock(payload);
-          return {
-            select: () => ({ single: async () => ({ data: { id: payload.id }, error: null }) }),
-          };
-        },
-      }),
+  it('uses the service RPC with the verified owner and fixed queued state', async () => {
+    rpcMock.mockReturnValue({
+      overrideTypes: async () => ({ data: [{ item_id: id, created: true }], error: null }),
     });
+    createServiceClientMock.mockReturnValue({ rpc: rpcMock });
 
-    await expect(insertCaptureForUser(TOKEN, input)).resolves.toBe(id);
-    expect(insertPayloadMock).toHaveBeenCalledWith({
-      id,
-      user_id: USER_ID,
-      source_url: input.sourceUrl,
-      source_platform: 'instagram',
-      status: 'queued',
-      transcript_status: 'pending',
-      status_reason: null,
-      capture_state: null,
+    await expect(insertCaptureForUser(USER_ID, input)).resolves.toEqual({
+      itemId: id,
+      created: true,
+    });
+    expect(rpcMock).toHaveBeenCalledWith('create_capture_item', {
+      p_id: id,
+      p_user_id: USER_ID,
+      p_source_url: input.sourceUrl,
+      p_source_platform: 'instagram',
+      p_submission_id: submissionId,
+    });
+  });
+
+  it('returns the existing owner item on a replay without creating another', async () => {
+    rpcMock.mockReturnValue({
+      overrideTypes: async () => ({ data: [{ item_id: id, created: false }], error: null }),
+    });
+    createServiceClientMock.mockReturnValue({ rpc: rpcMock });
+
+    await expect(insertCaptureForUser(USER_ID, input)).resolves.toEqual({
+      itemId: id,
+      created: false,
     });
   });
 
   it('propagates an insert failure', async () => {
-    createUserClientMock.mockReturnValue({
-      from: () => ({
-        insert: () => ({
-          select: () => ({
-            single: async () => ({ data: null, error: { code: '42501', message: 'denied' } }),
-          }),
-        }),
+    rpcMock.mockReturnValue({
+      overrideTypes: async () => ({
+        data: null,
+        error: { code: '42501', message: 'denied' },
       }),
     });
+    createServiceClientMock.mockReturnValue({ rpc: rpcMock });
 
     await expect(
-      insertCaptureForUser(TOKEN, {
-        id: '550e8400-e29b-41d4-a716-446655440000',
-        userId: USER_ID,
+      insertCaptureForUser(USER_ID, {
+        id,
         sourceUrl: 'https://example.com',
         sourcePlatform: 'other',
+        submissionId,
       }),
     ).rejects.toMatchObject({ code: '42501', message: 'denied' });
+  });
+
+  it('fails closed when the RPC returns no row', async () => {
+    rpcMock.mockReturnValue({
+      overrideTypes: async () => ({ data: [], error: null }),
+    });
+    createServiceClientMock.mockReturnValue({ rpc: rpcMock });
+
+    await expect(insertCaptureForUser(USER_ID, input)).rejects.toThrow(
+      'Capture insert returned no row',
+    );
   });
 });
 
@@ -340,7 +362,7 @@ describe('POST /api/capture auth', () => {
         requireAuth: createRequireAuth(async () => {
           throw new InvalidTokenError('bad signature');
         }),
-        insertCapture: async (_token, input) => input.id,
+        insertCapture: async (_token, input) => ({ itemId: input.id, created: true }),
         queue: makeQueue().queue,
       }),
     );
@@ -475,17 +497,108 @@ describe('POST /api/capture success', () => {
     });
 
     expect(res.status).toBe(202);
+    expect(recorder.userId).toBe(USER_ID);
     expect(recorder.input).not.toBeNull();
     const input = recorder.input as unknown as NewCapture;
     expect(input).toEqual({
       id: expect.stringMatching(UUID_RE),
-      userId: USER_ID,
       sourceUrl: 'https://www.threads.net/@user/post/abc?utm_source=share',
       sourcePlatform: 'threads',
+      submissionId: expect.stringMatching(UUID_RE),
     });
     const keys = Object.keys(input).sort();
-    expect(keys).toEqual(['id', 'sourcePlatform', 'sourceUrl', 'userId']);
+    expect(keys).toEqual(['id', 'sourcePlatform', 'sourceUrl', 'submissionId']);
   });
+
+  it('persists the client submission id across the request', async () => {
+    const submissionId = '650e8400-e29b-41d4-a716-446655440001';
+    const { app, recorder } = setup();
+    const res = await postCapture(app, {
+      body: JSON.stringify({
+        url: 'https://www.instagram.com/reel/abc123',
+        submissionId,
+      }),
+    });
+
+    expect(res.status).toBe(202);
+    expect(recorder.input?.submissionId).toBe(submissionId);
+  });
+
+  it('returns the existing item and creates no second job when the same submission replays', async () => {
+    const existingId = '750e8400-e29b-41d4-a716-446655440002';
+    const insert = vi.fn<CaptureDeps['insertCapture']>(async () => ({
+      itemId: existingId,
+      created: false,
+    }));
+    const { app, releases } = setup({ insertCapture: insert });
+    const res = await postCapture(app, {
+      body: JSON.stringify({
+        url: 'https://www.instagram.com/reel/abc123',
+        submissionId: '650e8400-e29b-41d4-a716-446655440001',
+      }),
+    });
+
+    expect(res.status).toBe(202);
+    await expect(res.json()).resolves.toEqual({ itemId: existingId, status: 'queued' });
+    expect(insert).toHaveBeenCalledTimes(1);
+
+    await tick();
+    expect(releases).toHaveLength(1);
+    expect(releases).not.toContain(existingId);
+  });
+
+  it.each(['finish', 'close'] as const)(
+    'keeps a replay item reserved until the original response ends with %s',
+    async (terminalEvent) => {
+      const proposedIds: string[] = [];
+      const created: boolean[] = [];
+      const insert = vi.fn<CaptureDeps['insertCapture']>(async (_userId, input) => {
+        proposedIds.push(input.id);
+        const isNew = proposedIds.length === 1;
+        created.push(isNew);
+        return { itemId: proposedIds[0] ?? input.id, created: isNew };
+      });
+      const originalOutgoing = new FakeOutgoing();
+      const replayOutgoing = new FakeOutgoing();
+      const { app, releases, isReserved } = setup({ insertCapture: insert });
+      const body = JSON.stringify({
+        url: 'https://www.instagram.com/reel/abc123',
+        submissionId: '650e8400-e29b-41d4-a716-446655440001',
+      });
+
+      const original = await postCapture(app, {
+        body,
+        env: { outgoing: asServerResponse(originalOutgoing) },
+      });
+      expect(original.status).toBe(202);
+      const originalBody = (await original.json()) as { itemId: string; status: string };
+      expect(originalBody).toEqual({ itemId: proposedIds[0], status: 'queued' });
+      const existingId = originalBody.itemId;
+
+      const replay = await postCapture(app, {
+        body,
+        env: { outgoing: asServerResponse(replayOutgoing) },
+      });
+      expect(replay.status).toBe(202);
+      await expect(replay.json()).resolves.toEqual({ itemId: existingId, status: 'queued' });
+      replayOutgoing.emit('finish');
+
+      expect(insert).toHaveBeenCalledTimes(2);
+      expect(created).toEqual([true, false]);
+      expect(proposedIds).toHaveLength(2);
+      expect(proposedIds[1]).not.toBe(existingId);
+      expect(isReserved(existingId)).toBe(true);
+      expect(releases).toEqual([proposedIds[1]]);
+
+      originalOutgoing.emit(terminalEvent);
+      expect(isReserved(existingId)).toBe(false);
+      expect(releases).toEqual([proposedIds[1], existingId]);
+
+      originalOutgoing.emit('finish');
+      originalOutgoing.emit('close');
+      expect(releases).toEqual([proposedIds[1], existingId]);
+    },
+  );
 });
 
 describe('POST /api/capture insert failure', () => {
@@ -624,7 +737,7 @@ describe('POST /api/capture reservation release', () => {
 
   it('releases when the response schema rejects the inserted id after the insert', async () => {
     const { app, releases } = setup({
-      insertCapture: async () => 'not-a-uuid',
+      insertCapture: async () => ({ itemId: 'not-a-uuid', created: true }),
     });
 
     const res = await postCapture(app, {

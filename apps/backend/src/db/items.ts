@@ -21,7 +21,7 @@ import {
   markCaptureMediaDeleting,
   readCaptureMediaManifest,
 } from './capture-media.js';
-import { createUserClient } from './client.js';
+import { createServiceClient, createUserClient } from './client.js';
 
 export const ITEM_COLUMNS = [
   'id',
@@ -278,39 +278,45 @@ export async function getItemDetailForUser(
 /** Fields the capture route supplies; the insert owns the fixed queued state. */
 export interface NewCapture {
   id: string;
-  userId: string;
   sourceUrl: string;
   sourcePlatform: SourcePlatform;
+  /** Client-persisted logical submission identity; the same value is a replay. */
+  submissionId: string;
+}
+
+export interface CaptureInsertResult {
+  itemId: string;
+  /** False when the owner already has this submissionId; no new job was created. */
+  created: boolean;
 }
 
 /**
- * Insert a new queued item owned by the authenticated user. The user client and
- * explicit owner make RLS apply; only the persisted id is returned.
+ * Trusted server intake. The route passes the user id it verified from the JWT;
+ * the service-role RPC owns the fixed queued state and resolves a same-owner
+ * replay atomically. The service key never reaches the route or the mobile app.
  */
 export async function insertCaptureForUser(
-  accessToken: string,
+  userId: string,
   input: NewCapture,
-): Promise<string> {
-  const db = createUserClient(accessToken);
+): Promise<CaptureInsertResult> {
+  const db = createServiceClient();
 
   const { data, error } = await db
-    .from('saved_items')
-    .insert({
-      id: input.id,
-      user_id: input.userId,
-      source_url: input.sourceUrl,
-      source_platform: input.sourcePlatform,
-      status: 'queued',
-      transcript_status: 'pending',
-      status_reason: null,
-      capture_state: null,
+    .rpc('create_capture_item', {
+      p_id: input.id,
+      p_user_id: userId,
+      p_source_url: input.sourceUrl,
+      p_source_platform: input.sourcePlatform,
+      p_submission_id: input.submissionId,
     })
-    .select('id')
-    .single<{ id: string }>();
+    .overrideTypes<Array<{ item_id: string; created: boolean }>, { merge: false }>();
 
   if (error) throwQueryError(error);
 
-  return data.id;
+  const row = Array.isArray(data) ? data[0] : undefined;
+  if (!row) throw new Error('Capture insert returned no row');
+
+  return { itemId: row.item_id, created: row.created };
 }
 
 /** Delete without a pre-read: a returned id is the only proof of ownership. */

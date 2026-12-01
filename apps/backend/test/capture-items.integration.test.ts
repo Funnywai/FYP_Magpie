@@ -265,6 +265,18 @@ async function countRows(table: string, column: string, value: string): Promise<
   return data?.length ?? 0;
 }
 
+async function submissionItemIds(userId: string, submissionId: string): Promise<string[]> {
+  const { data, error } = await service
+    .from('saved_items')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('submission_id', submissionId)
+    .returns<{ id: string }[]>();
+
+  if (error) throw new Error(`submission scan failed: ${error.message}`);
+  return (data ?? []).map((row) => row.id);
+}
+
 async function pendingFixtureItemIds(): Promise<string[]> {
   const { data, error } = await service
     .from('saved_items')
@@ -572,7 +584,7 @@ describeDb('capture items against real Supabase', () => {
       },
       capture: {
         requireAuth: testRequireAuth,
-        insertCapture: (token, input) => insertImpl(token, input),
+        insertCapture: (userId, input) => insertImpl(userId, input),
         queue,
       },
     });
@@ -700,12 +712,12 @@ describeDb('capture items against real Supabase', () => {
 
       const worker = createTestWorker(runCapture);
       queueTarget = worker;
-      insertImpl = async (token, input) => {
-        const id = await insertCaptureForUser(token, input);
-        trackItem(id);
-        committed.resolve(id);
+      insertImpl = async (userId, input) => {
+        const result = await insertCaptureForUser(userId, input);
+        trackItem(result.itemId);
+        committed.resolve(result.itemId);
         await acknowledged.promise;
-        return id;
+        return result;
       };
 
       try {
@@ -857,10 +869,10 @@ describeDb('capture items against real Supabase', () => {
         }),
       );
       queueTarget = worker;
-      insertImpl = async (token, input) => {
-        const id = await insertCaptureForUser(token, input);
-        trackItem(id);
-        return id;
+      insertImpl = async (userId, input) => {
+        const result = await insertCaptureForUser(userId, input);
+        trackItem(result.itemId);
+        return result;
       };
 
       try {
@@ -1330,6 +1342,53 @@ describeDb('capture items against real Supabase', () => {
     });
   });
 
+  describe('capture submission replay', () => {
+    function postCapture(token: string, body: unknown): Promise<Response> {
+      return api('/api/capture', token, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    }
+
+    it('resolves one owner submission to one row and keeps other owners isolated', async () => {
+      const submissionId = randomUUID();
+      const sourceUrl = `https://www.instagram.com/reel/${randomUUID()}`;
+
+      const first = await postCapture(owner.token, { url: sourceUrl, submissionId });
+      expect(first.status).toBe(202);
+      const firstBody = (await first.json()) as { itemId: string; status: string };
+      trackItem(firstBody.itemId);
+      expect(firstBody.status).toBe('queued');
+
+      const replay = await postCapture(owner.token, { url: sourceUrl, submissionId });
+      expect(replay.status).toBe(202);
+      const replayBody = (await replay.json()) as { itemId: string; status: string };
+      expect(replayBody).toEqual({ itemId: firstBody.itemId, status: 'queued' });
+      expect(await submissionItemIds(owner.id, submissionId)).toEqual([firstBody.itemId]);
+      expect(await countRows('saved_items', 'id', firstBody.itemId)).toBe(1);
+
+      const otherSubmissionId = randomUUID();
+      const distinct = await postCapture(owner.token, {
+        url: sourceUrl,
+        submissionId: otherSubmissionId,
+      });
+      const distinctBody = (await distinct.json()) as { itemId: string };
+      trackItem(distinctBody.itemId);
+      expect(distinctBody.itemId).not.toBe(firstBody.itemId);
+      expect(await submissionItemIds(owner.id, otherSubmissionId)).toEqual([
+        distinctBody.itemId,
+      ]);
+
+      const foreignReplay = await postCapture(second.token, { url: sourceUrl, submissionId });
+      const foreignBody = (await foreignReplay.json()) as { itemId: string };
+      trackItem(foreignBody.itemId);
+      expect(foreignBody.itemId).not.toBe(firstBody.itemId);
+      expect(await submissionItemIds(second.id, submissionId)).toEqual([foreignBody.itemId]);
+      expect(await submissionItemIds(owner.id, submissionId)).toEqual([firstBody.itemId]);
+    });
+  });
+
   describe('items detail, RLS, and delete', () => {
     it('returns the expected item and precisely ordered child arrays for the owner', async () => {
       const response = await api(`/api/items/${fixtureId}`, owner.token);
@@ -1373,6 +1432,35 @@ describeDb('capture items against real Supabase', () => {
 
       // The failed foreign delete must not have removed the owner's row.
       expect(await countRows('saved_items', 'id', fixtureId)).toBe(1);
+    });
+
+    it('denies owner inserts and worker-state updates while keeping owner reads', async () => {
+      const ownerClient = createUserClient(owner.token);
+
+      const inserted = await ownerClient
+        .from('saved_items')
+        .insert({
+          user_id: owner.id,
+          source_url: 'https://www.instagram.com/reel/direct-write',
+          source_platform: 'instagram',
+        })
+        .select('id');
+      expect(inserted.error?.code).toBe('42501');
+
+      const updated = await ownerClient
+        .from('saved_items')
+        .update({ status: 'done', capture_state: FIXTURE_CAPTURE_STATE })
+        .eq('id', fixtureId)
+        .select('id');
+      expect(updated.error?.code).toBe('42501');
+
+      const read = await ownerClient
+        .from('saved_items')
+        .select('id')
+        .eq('id', fixtureId)
+        .maybeSingle<{ id: string }>();
+      expect(read.error).toBeNull();
+      expect(read.data?.id).toBe(fixtureId);
     });
 
     it('filters direct non-owner reads and deletes by RLS', async () => {

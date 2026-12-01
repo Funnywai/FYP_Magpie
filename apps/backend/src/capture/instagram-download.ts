@@ -65,6 +65,10 @@ export interface InstagramDownloadDeps {
   deadlineMs?: number;
   /** Test seam only; production uses MAX_MEDIA_BYTES. */
   maxBytes?: number;
+  /** Test seam only; production removes the attempt directory. */
+  cleanup?: typeof cleanupInstagramAttempt;
+  /** Called when a failed attempt cannot be removed and the worker must retry. */
+  onCleanupPending?: (directory: string) => void;
 }
 
 class DownloadFailure extends Error {
@@ -348,6 +352,7 @@ export async function downloadInstagramVideo(
   const deadlineMs = deps.deadlineMs ?? DOWNLOAD_DEADLINE_MS;
   const maxBytes = deps.maxBytes ?? MAX_MEDIA_BYTES;
   const transport = deps.transport ?? createNodePinnedTransport();
+  const cleanupDirectory = deps.cleanup ?? cleanupInstagramAttempt;
 
   const controller = new AbortController();
   const timer = setTimeout(
@@ -358,95 +363,110 @@ export async function downloadInstagramVideo(
 
   let directory: string | null = null;
   let succeeded = false;
+  let result: InstagramDownloadResult | null = null;
+  let unexpected: unknown = null;
 
   try {
-    directory = await createAttemptDirectory(root, input.itemId);
+    result = await (async (): Promise<InstagramDownloadResult> => {
+      const attemptDirectory = await createAttemptDirectory(root, input.itemId);
+      directory = attemptDirectory;
 
-    let answers;
-    try {
-      answers = await resolveWithDeadline(parsed.target.hostname, undefined, deps.resolveAddresses);
-    } catch {
-      if (controller.signal.aborted) throw new DownloadFailure('media_timeout');
-      throw new DownloadFailure('media_unavailable');
-    }
-
-    const selection = selectPinnedAddress(answers);
-    if (selection.kind === 'blocked') throw new DownloadFailure('media_blocked');
-    if (selection.kind === 'none') throw new DownloadFailure('media_unavailable');
-
-    if (controller.signal.aborted) throw new DownloadFailure('media_timeout');
-
-    let response: PinnedTransportResponse;
-    try {
-      response = await transport({
-        hostname: parsed.target.hostname,
-        address: selection.address,
-        path: parsed.target.path,
-        headers: MEDIA_HEADERS,
-        signal: controller.signal,
-      });
-    } catch (error) {
-      if (controller.signal.aborted) throw new DownloadFailure('media_timeout');
-      if (isTlsFailure(error)) throw new DownloadFailure('media_blocked');
-      throw new DownloadFailure('media_unavailable');
-    }
-
-    if (response.status !== 200) {
-      response.body.destroy();
-      if (response.status === 408) throw new DownloadFailure('media_timeout');
-      throw new DownloadFailure('media_unavailable');
-    }
-
-    if (!isIdentityEncoding(headerValue(response.headers, 'content-encoding'))) {
-      response.body.destroy();
-      throw new DownloadFailure('media_invalid');
-    }
-
-    if (!isVideoContentType(headerValue(response.headers, 'content-type'))) {
-      response.body.destroy();
-      throw new DownloadFailure('media_invalid');
-    }
-
-    try {
-      const length = parseContentLength(headerValue(response.headers, 'content-length'));
-      if (length !== null && length > maxBytes) {
-        throw new DownloadFailure('media_too_large');
+      let answers;
+      try {
+        answers = await resolveWithDeadline(parsed.target.hostname, undefined, deps.resolveAddresses);
+      } catch {
+        if (controller.signal.aborted) throw new DownloadFailure('media_timeout');
+        throw new DownloadFailure('media_unavailable');
       }
-    } catch (error) {
-      response.body.destroy();
-      throw error;
-    }
 
-    const sourcePath = path.join(directory, SOURCE_VIDEO_FILENAME);
-    let bytes: number;
-    try {
-      bytes = await streamToFile(response.body, sourcePath, controller.signal, maxBytes);
-    } catch (error) {
-      if (error instanceof DownloadFailure) throw error;
+      const selection = selectPinnedAddress(answers);
+      if (selection.kind === 'blocked') throw new DownloadFailure('media_blocked');
+      if (selection.kind === 'none') throw new DownloadFailure('media_unavailable');
+
       if (controller.signal.aborted) throw new DownloadFailure('media_timeout');
-      if (isTlsFailure(error)) throw new DownloadFailure('media_blocked');
-      throw new DownloadFailure('media_unavailable');
-    }
 
-    succeeded = true;
-    console.info('[instagram-download] downloaded');
-    return { kind: 'downloaded', directory, sourcePath, bytes };
+      let response: PinnedTransportResponse;
+      try {
+        response = await transport({
+          hostname: parsed.target.hostname,
+          address: selection.address,
+          path: parsed.target.path,
+          headers: MEDIA_HEADERS,
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (controller.signal.aborted) throw new DownloadFailure('media_timeout');
+        if (isTlsFailure(error)) throw new DownloadFailure('media_blocked');
+        throw new DownloadFailure('media_unavailable');
+      }
+
+      if (response.status !== 200) {
+        response.body.destroy();
+        if (response.status === 408) throw new DownloadFailure('media_timeout');
+        throw new DownloadFailure('media_unavailable');
+      }
+
+      if (!isIdentityEncoding(headerValue(response.headers, 'content-encoding'))) {
+        response.body.destroy();
+        throw new DownloadFailure('media_invalid');
+      }
+
+      if (!isVideoContentType(headerValue(response.headers, 'content-type'))) {
+        response.body.destroy();
+        throw new DownloadFailure('media_invalid');
+      }
+
+      try {
+        const length = parseContentLength(headerValue(response.headers, 'content-length'));
+        if (length !== null && length > maxBytes) {
+          throw new DownloadFailure('media_too_large');
+        }
+      } catch (error) {
+        response.body.destroy();
+        throw error;
+      }
+
+      const sourcePath = path.join(attemptDirectory, SOURCE_VIDEO_FILENAME);
+      let bytes: number;
+      try {
+        bytes = await streamToFile(response.body, sourcePath, controller.signal, maxBytes);
+      } catch (error) {
+        if (error instanceof DownloadFailure) throw error;
+        if (controller.signal.aborted) throw new DownloadFailure('media_timeout');
+        if (isTlsFailure(error)) throw new DownloadFailure('media_blocked');
+        throw new DownloadFailure('media_unavailable');
+      }
+
+      succeeded = true;
+      console.info('[instagram-download] downloaded');
+      return { kind: 'downloaded', directory: attemptDirectory, sourcePath, bytes };
+    })();
   } catch (error) {
-    let reason: InstagramDownloadFailureReason;
     if (error instanceof DownloadFailure) {
-      reason = error.reason;
+      result = fail(error.reason);
+      console.warn(`[instagram-download] failed: ${error.reason}`);
     } else if (error instanceof WorkspaceSecurityError) {
-      reason = 'media_invalid';
+      result = fail('media_invalid');
+      console.warn('[instagram-download] failed: media_invalid');
     } else {
       // Unexpected I/O or programming failure: never disguise it as media.
-      throw error;
+      unexpected = error;
     }
-    console.warn(`[instagram-download] failed: ${reason}`);
-    return fail(reason);
   } finally {
     clearTimeout(timer);
-    if (!succeeded && directory !== null) {
-      await cleanupInstagramAttempt(directory);
+  }
+
+  if (!succeeded && directory !== null) {
+    try {
+      await cleanupDirectory(directory);
+    } catch {
+      deps.onCleanupPending?.(directory);
+      if (unexpected !== null) throw unexpected;
+      return result ?? fail('media_unavailable');
     }
   }
+
+  if (unexpected !== null) throw unexpected;
+  if (result === null) throw new Error('Download finished without a result');
+  return result;
 }

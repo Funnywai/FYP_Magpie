@@ -4,12 +4,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const getSession = vi.fn();
 const refreshSession = vi.fn();
 const signOut = vi.fn();
+const createSignedUrl = vi.fn();
+const storageFrom = vi.fn(() => ({ createSignedUrl }));
 
 vi.mock('./supabase', () => ({
-  supabase: { auth: { getSession, refreshSession, signOut } },
+  supabase: {
+    auth: { getSession, refreshSession, signOut },
+    storage: { from: storageFrom },
+  },
 }));
 
-const { apiFetch, getItemDetail, listItems, submitCapture } = await import('./api');
+const { apiFetch, getItemDetail, getItemThumbnailUrl, listItems, submitCapture } =
+  await import('./api');
 
 const SESSION_A = { access_token: 'token-1', user: { id: 'user-a' } };
 const SESSION_A2 = { access_token: 'token-2', user: { id: 'user-a' } };
@@ -78,7 +84,7 @@ function unauthorized(): Response {
   return json({ error: { code: 'UNAUTHENTICATED', message: 'expired' } }, 401);
 }
 
-function session(value: typeof SESSION_A | typeof SESSION_B | null) {
+function session(value: { access_token: string; user: { id: string } } | null) {
   return { data: { success: true, session: value } };
 }
 
@@ -89,6 +95,10 @@ beforeEach(() => {
   getSession.mockResolvedValue(session(SESSION_A));
   refreshSession.mockResolvedValue({ data: { session: SESSION_A2 }, error: null });
   signOut.mockResolvedValue({ error: null });
+  createSignedUrl.mockResolvedValue({
+    data: { signedUrl: 'https://signed.test/thumb' },
+    error: null,
+  });
 });
 
 afterEach(() => {
@@ -285,6 +295,20 @@ describe('submitCapture', () => {
     expect(headers['Content-Type']).toBe('application/json');
   });
 
+  it('serializes the persisted submission id', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(json({ itemId: ITEM_ID, status: 'queued' }, 202));
+
+    await submitCapture({
+      url: 'https://example.test/reel/1',
+      submissionId: '55555555-5555-4555-8555-555555555555',
+    });
+
+    const [, init] = vi.mocked(fetch).mock.calls[0]!;
+    expect(init?.body).toBe(
+      '{"url":"https://example.test/reel/1","submissionId":"55555555-5555-4555-8555-555555555555"}',
+    );
+  });
+
   it('does not retry an ambiguous POST failure', async () => {
     vi.mocked(fetch).mockRejectedValue(new TypeError('Network request failed'));
 
@@ -361,6 +385,44 @@ describe('submitCapture', () => {
       code: 'INVALID_RESPONSE',
       status: 202,
     });
+  });
+});
+
+describe('getItemThumbnailUrl', () => {
+  const SESSION_THUMB = { access_token: 'token-t', user: { id: USER_ID } };
+
+  it('signs the canonical owner/item thumbnail with a short ttl', async () => {
+    getSession.mockResolvedValue(session(SESSION_THUMB));
+
+    await expect(getItemThumbnailUrl(ITEM_ID, USER_ID)).resolves.toBe(
+      'https://signed.test/thumb',
+    );
+    expect(storageFrom).toHaveBeenCalledWith('capture-media');
+    expect(createSignedUrl).toHaveBeenCalledWith(`${USER_ID}/${ITEM_ID}/thumbnail.jpg`, 300);
+  });
+
+  it('refuses another account without asking Storage', async () => {
+    getSession.mockResolvedValue(session(SESSION_B));
+
+    await expect(getItemThumbnailUrl(ITEM_ID, USER_ID)).resolves.toBeNull();
+    expect(createSignedUrl).not.toHaveBeenCalled();
+  });
+
+  it('returns null when the thumbnail is missing or refused', async () => {
+    getSession.mockResolvedValue(session(SESSION_THUMB));
+    createSignedUrl.mockResolvedValueOnce({
+      data: null,
+      error: { message: 'Object not found' },
+    });
+
+    await expect(getItemThumbnailUrl(ITEM_ID, USER_ID)).resolves.toBeNull();
+  });
+
+  it('never signs an arbitrary path', async () => {
+    getSession.mockResolvedValue(session(SESSION_THUMB));
+
+    await expect(getItemThumbnailUrl('../other', USER_ID)).resolves.toBeNull();
+    expect(createSignedUrl).not.toHaveBeenCalled();
   });
 });
 

@@ -300,6 +300,35 @@ describe('downloadInstagramVideo response rules', () => {
   });
 });
 
+describe('downloadInstagramVideo cleanup failures', () => {
+  it('keeps the original failure and reports the attempt when removal fails', async () => {
+    const cleanup = vi.fn(async () => {
+      throw new Error('rm denied');
+    });
+    const onCleanupPending = vi.fn();
+    const { transport } = recordingTransport({
+      status: 404,
+      headers: {},
+      body: Readable.from([]),
+    });
+
+    const result = await downloadInstagramVideo(
+      { url: signedUrl(), itemId, tempRoot: root },
+      {
+        resolveAddresses: publicResolver(),
+        transport,
+        cleanup,
+        onCleanupPending,
+      },
+    );
+
+    expect(result).toEqual({ kind: 'failed', reason: 'media_unavailable' });
+    expect(cleanup).toHaveBeenCalledWith(attemptPath());
+    expect(onCleanupPending).toHaveBeenCalledWith(attemptPath());
+    expect(await isMissing(attemptPath())).toBe(false);
+  });
+});
+
 describe('downloadInstagramVideo deadline and cleanup', () => {
   it('aborts a body stalled after the headers', async () => {
     const stalled = new Readable({

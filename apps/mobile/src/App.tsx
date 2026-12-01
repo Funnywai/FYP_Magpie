@@ -1,4 +1,6 @@
+import { ShareIntentProvider } from 'expo-share-intent';
 import { StatusBar } from 'expo-status-bar';
+import { Platform } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { AuthProvider, useAuth } from './auth/AuthProvider';
@@ -29,17 +31,19 @@ function AccountBoundary() {
   );
 }
 
-// Provider order: safe area -> theme (fonts) -> language -> data -> navigation.
+// Provider order: safe area -> share intent -> theme (fonts) -> language -> data -> navigation.
 export function App() {
   return (
     <SafeAreaProvider>
-      <ThemeProvider>
-      <LangProvider>
-        <AuthProvider>
-          <AccountBoundary />
-        </AuthProvider>
-      </LangProvider>
-      </ThemeProvider>
+      <ShareIntentProvider options={{ resetOnBackground: false, disabled: Platform.OS !== 'ios' }}>
+        <ThemeProvider>
+          <LangProvider>
+            <AuthProvider>
+              <AccountBoundary />
+            </AuthProvider>
+          </LangProvider>
+        </ThemeProvider>
+      </ShareIntentProvider>
     </SafeAreaProvider>
   );
 }

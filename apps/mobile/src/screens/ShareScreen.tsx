@@ -1,5 +1,5 @@
 import { captureRequestSchema, type ItemDetailResponse } from '@magpie/shared';
-import { useNavigation } from '@react-navigation/native';
+import { useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
 import { useEffect, useRef, useState } from 'react';
 import { TextInput, View } from 'react-native';
 
@@ -12,7 +12,7 @@ import { Tag } from '../components/Tag';
 import { Txt } from '../components/Txt';
 import { useLang } from '../i18n/LangProvider';
 import { ApiClientError, submitCapture } from '../lib/api';
-import type { RootNav } from '../navigation/types';
+import type { RootNav, RootParamList } from '../navigation/types';
 import { pollCapture } from '../state/capture-poll';
 import { failureFor } from '../state/item-mapper';
 import { useItems } from '../state/ItemsProvider';
@@ -22,11 +22,16 @@ import {
   isSubmitAbort,
   terminalNotice,
 } from '../state/share-flow';
+import {
+  SubmissionPersistenceError,
+  submitCaptureWithIdentity,
+} from '../state/share-submission';
+import { secureSubmissionStore } from '../state/submission-store';
 import { border, fonts, radius, typography } from '../theme/tokens';
 import { useTheme } from '../theme/useTheme';
 import { detectPlatform, platformLabel } from '../utils/format';
 
-type SubmitProblem = 'invalid' | 'temporary' | null;
+type SubmitProblem = 'invalid' | 'temporary' | 'storage' | null;
 
 type Stage =
   | { kind: 'editing' }
@@ -39,13 +44,15 @@ type Stage =
 /** Transparent-modal route: the sheet is the screen. A real capture is queued, then tracked by polling. */
 export function ShareScreen() {
   const nav = useNavigation<RootNav>();
+  const { params } = useRoute<RouteProp<RootParamList, 'Share'>>();
+  const sharedUrl = params?.url;
   const { colors } = useTheme();
   const { s, loc } = useLang();
   const { session } = useAuth();
   // Only reload is used: the server is the source of truth, never a local fake row.
   const { reload } = useItems();
   const [open, setOpen] = useState(true);
-  const [url, setUrl] = useState('');
+  const [url, setUrl] = useState(sharedUrl ?? '');
   const [invalid, setInvalid] = useState(false);
   const [submitProblem, setSubmitProblem] = useState<SubmitProblem>(null);
   const [stage, setStage] = useState<Stage>({ kind: 'editing' });
@@ -80,6 +87,40 @@ export function ShareScreen() {
       if (submitAttempted.current && !closing.current) void reloadRef.current();
     };
   }, []);
+
+  // A new system share replaces any current draft and starts from editing.
+  useEffect(() => {
+    if (sharedUrl === undefined) return;
+    runRef.current?.abort();
+    itemIdRef.current = null;
+    setUrl(sharedUrl);
+    setStage({ kind: 'editing' });
+    setSubmitProblem(null);
+    setInvalid(false);
+    setSnapshot(null);
+  }, [sharedUrl]);
+
+  // Re-opening the sheet after an ambiguous save restores the same draft and id.
+  useEffect(() => {
+    const userId = session?.user.id;
+    if (!userId) return;
+    let active = true;
+    void secureSubmissionStore
+      .read(userId)
+      .then((pending) => {
+        if (!active || pending === null) return;
+        setUrl((current) => (current.length === 0 ? pending.url : current));
+      })
+      .catch((error: unknown) => {
+        console.warn(
+          '[share-screen] pending submission read failed:',
+          error instanceof Error ? error.name : 'unknown',
+        );
+      });
+    return () => {
+      active = false;
+    };
+  }, [session?.user.id]);
 
   const platform = detectPlatform(url.trim());
 
@@ -141,6 +182,9 @@ export function ShareScreen() {
       return;
     }
 
+    const userId = session?.user.id;
+    if (!userId) return;
+
     inFlight.current = true;
     submitAttempted.current = true;
     runRef.current?.abort();
@@ -152,8 +196,14 @@ export function ShareScreen() {
 
     void (async () => {
       try {
-        // No queued state is shown until the server acknowledges the request.
-        const response = await submitCapture(parsed.data, controller.signal);
+        // No queued state is shown until the id is durable and the server acknowledges.
+        const response = await submitCaptureWithIdentity({
+          userId,
+          url: parsed.data.url,
+          store: secureSubmissionStore,
+          submit: submitCapture,
+          signal: controller.signal,
+        });
         if (controller.signal.aborted) return;
 
         itemIdRef.current = response.itemId;
@@ -163,6 +213,13 @@ export function ShareScreen() {
         await startTracking();
       } catch (error) {
         if (isSubmitAbort(error, controller.signal)) return;
+
+        if (error instanceof SubmissionPersistenceError) {
+          setStage({ kind: 'editing' });
+          setInvalid(false);
+          setSubmitProblem('storage');
+          return;
+        }
 
         const failure = classifySubmitFailure(error);
         if (failure === 'invalid') {
@@ -260,6 +317,11 @@ export function ShareScreen() {
         {stage.kind === 'editing' && submitProblem === 'temporary' && (
           <Txt type="body" color="dangerText">
             {s.serverError}
+          </Txt>
+        )}
+        {stage.kind === 'editing' && submitProblem === 'storage' && (
+          <Txt type="body" color="dangerText">
+            {s.shareStorageError}
           </Txt>
         )}
         <Button label={s.save} disabled={stage.kind !== 'editing'} onPress={save} />

@@ -8,6 +8,7 @@ import {
 } from '../src/capture/instagram-media.js';
 import type { CaptureMediaManifest, CaptureMediaStorage } from '../src/db/capture-media.js';
 import {
+  CaptureCleanupPending,
   CaptureStorageError,
   ClaimLostError,
   type CaptureCheckpoint,
@@ -560,7 +561,7 @@ describe('Instagram transient media pipeline', () => {
     expect(events).toContain('reconcile');
   });
 
-  it('never reports done when temp cleanup fails', async () => {
+  it('defers done when temp cleanup fails', async () => {
     const { deps, events } = makeDeps({
       cleanup: async () => {
         events.push('cleanup-failed');
@@ -569,11 +570,45 @@ describe('Instagram transient media pipeline', () => {
     });
     const { checkpoint } = makeCheckpoint(events);
 
-    const outcome = await run(deps, checkpoint);
-
-    expect(outcome.kind).toBe('needs_media');
-    if (outcome.kind === 'needs_media') expect(outcome.failureReason).toBe('media_cleanup_failed');
+    await expect(run(deps, checkpoint)).rejects.toMatchObject({
+      name: 'CaptureCleanupPending',
+      directory: ATTEMPT,
+      outcome: { kind: 'done', mode: 'media_with_audio' },
+    });
     expect(events.at(-1)).toBe('cleanup-failed');
+  });
+
+  it('keeps a failed download cleanup obligation visible to the worker', async () => {
+    const { deps, events } = makeDeps({
+      download: async (_input, downloadDeps) => {
+        events.push('download');
+        downloadDeps?.onCleanupPending?.(ATTEMPT);
+        return { kind: 'failed', reason: 'media_unavailable' };
+      },
+    });
+    const { checkpoint } = makeCheckpoint(events);
+
+    await expect(run(deps, checkpoint)).rejects.toMatchObject({
+      name: 'CaptureCleanupPending',
+      directory: ATTEMPT,
+      outcome: { kind: 'needs_media', failureReason: 'media_unavailable' },
+    });
+  });
+
+  it('keeps a non-done outcome pending when cleanup fails', async () => {
+    const { deps, events } = makeDeps({
+      probe: async () => {
+        events.push('probe');
+        return { kind: 'failed', reason: 'media_invalid' };
+      },
+      cleanup: async () => {
+        events.push('cleanup-failed');
+        throw new Error('rm denied');
+      },
+    });
+    const { checkpoint } = makeCheckpoint(events);
+
+    await expect(run(deps, checkpoint)).rejects.toBeInstanceOf(CaptureCleanupPending);
   });
 
   it('reports missing providers as sanitized needs_media without leaking config', async () => {

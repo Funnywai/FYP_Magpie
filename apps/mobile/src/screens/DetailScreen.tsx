@@ -1,6 +1,6 @@
 import { useFocusEffect, useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Linking, Pressable, ScrollView, View } from 'react-native';
+import { Image, Linking, Pressable, ScrollView, View } from 'react-native';
 
 import { uuidSchema, type ItemDetailResponse } from '@magpie/shared';
 
@@ -17,7 +17,7 @@ import { Tag } from '../components/Tag';
 import { Thumb } from '../components/Thumb';
 import { Txt } from '../components/Txt';
 import { useLang } from '../i18n/LangProvider';
-import { getItemDetail } from '../lib/api';
+import { getItemDetail, getItemThumbnailUrl } from '../lib/api';
 import type { RootNav, RootParamList } from '../navigation/types';
 import { isTerminalStatus } from '../state/capture-poll';
 import { catchUpDecision, detailFailureOutcome } from '../state/detail-view';
@@ -57,6 +57,7 @@ export function DetailScreen() {
   const validId = uuidSchema.safeParse(id).success;
   const [state, setState] = useState<DetailState>({ kind: 'loading' });
   const [refreshing, setRefreshing] = useState(false);
+  const [thumbnail, setThumbnail] = useState<{ itemId: string; url: string } | null>(null);
   // Transcript starts expanded so the evidence is visible without an extra tap.
   const [openTranscript, setOpenTranscript] = useState(true);
   // Aborting this controller cancels the focused read or a superseded retry.
@@ -110,6 +111,33 @@ export function DetailScreen() {
     },
     [id, validId],
   );
+
+  const loadedItem = state.kind === 'loaded' ? state.detail.item : null;
+  const loadedItemId = loadedItem?.id ?? null;
+  const loadedOwnerId = loadedItem?.userId ?? null;
+  const loadedStatus = loadedItem?.status ?? null;
+
+  useEffect(() => {
+    if (loadedItemId === null || loadedOwnerId === null) return;
+    const controller = new AbortController();
+    let active = true;
+    void getItemThumbnailUrl(loadedItemId, loadedOwnerId, controller.signal)
+      .then((url) => {
+        if (!active) return;
+        setThumbnail(url === null ? null : { itemId: loadedItemId, url });
+      })
+      .catch(() => {
+        if (active) {
+          setThumbnail((current) => (current?.itemId === loadedItemId ? current : null));
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [loadedItemId, loadedOwnerId, loadedStatus]);
+
+  const thumbnailUrl = thumbnail?.itemId === id ? thumbnail.url : null;
 
   // Fetch on focus; a blur or an id change aborts the read. No polling loop here.
   useFocusEffect(
@@ -204,8 +232,30 @@ export function DetailScreen() {
     return (
       <>
         <HardShadow grow={false}>
-          {/* Decorative 16:9 stand-in; the API does not expose the captured thumbnail. */}
-          <Thumb item={toUiItem(item)} ratio={16 / 9} />
+          {thumbnailUrl ? (
+            <View
+              style={{
+                borderWidth: border.width,
+                borderColor: colors.ink,
+                borderRadius: radius.tag,
+                overflow: 'hidden',
+                aspectRatio: 16 / 9,
+              }}
+            >
+              <Image
+                source={{ uri: thumbnailUrl }}
+                style={{ width: '100%', height: '100%' }}
+                resizeMode="cover"
+                accessibilityLabel={s.thumbnail}
+                accessibilityIgnoresInvertColors
+                onError={() => {
+                  setThumbnail((current) => (current?.itemId === item.id ? null : current));
+                }}
+              />
+            </View>
+          ) : (
+            <Thumb item={toUiItem(item)} ratio={16 / 9} />
+          )}
         </HardShadow>
         {/* Opening the original post is the one outward link, and it only calls the OS. */}
         <Button label={s.openOriginal} variant="ghost" accessibilityHint={s.openOriginalHint} onPress={() => void Linking.openURL(item.sourceUrl).catch(() => undefined)} style={{ alignSelf: 'flex-start' }} />

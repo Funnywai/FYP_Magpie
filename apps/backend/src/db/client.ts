@@ -23,9 +23,10 @@ export function createUserClient(accessToken: string) {
 }
 
 /**
- * Server-only client for the background worker. It uses the service-role key,
- * so it must never be handed to a route or an injected runner, and the key must
- * never be logged. Constructed lazily so importing this module needs no env.
+ * Server-only client for trusted server operations: the background worker and
+ * the validated capture intake RPC. It uses the service-role key, so the client
+ * must never be handed to a route or an injected runner, and the key must never
+ * be logged. Constructed lazily so importing this module needs no env.
  */
 export function createServiceClient() {
   return createClient(required('SUPABASE_URL'), required('SUPABASE_SERVICE_ROLE_KEY'), {

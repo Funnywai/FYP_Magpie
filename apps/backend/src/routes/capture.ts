@@ -6,7 +6,7 @@ import { Hono, type MiddlewareHandler } from 'hono';
 
 import type { AuthEnv } from '../auth/require-auth.js';
 import { resolveSourcePlatform } from '../capture/source.js';
-import type { NewCapture } from '../db/items.js';
+import type { CaptureInsertResult, NewCapture } from '../db/items.js';
 import { apiError, mapUnknownDataApiError } from '../errors.js';
 
 /** The real worker (Task 4) implements this; `release` also wakes the drain. */
@@ -17,7 +17,7 @@ export interface CaptureQueue {
 
 export interface CaptureDeps {
   requireAuth: MiddlewareHandler<AuthEnv>;
-  insertCapture: (accessToken: string, input: NewCapture) => Promise<string>;
+  insertCapture: (userId: string, input: NewCapture) => Promise<CaptureInsertResult>;
   queue: CaptureQueue;
 }
 
@@ -94,13 +94,13 @@ export function createCaptureRoutes(deps: CaptureDeps) {
     deps.queue.reserve(itemId);
     const release = once(() => deps.queue.release(itemId));
 
-    let insertedId: string;
+    let inserted: CaptureInsertResult;
     try {
-      insertedId = await deps.insertCapture(c.get('accessToken'), {
+      inserted = await deps.insertCapture(c.get('userId'), {
         id: itemId,
-        userId: c.get('userId'),
         sourceUrl: parsed.data.url,
         sourcePlatform: resolveSourcePlatform(parsed.data.url),
+        submissionId: parsed.data.submissionId ?? randomUUID(),
       });
     } catch (error) {
       release();
@@ -108,13 +108,22 @@ export function createCaptureRoutes(deps: CaptureDeps) {
       return c.json(mapped.body, mapped.status);
     }
 
+    const releaseAfterDelivery = () => {
+      // Only release the id this request reserved. A replay resolves to an
+      // existing item whose reservation may still be held by the original
+      // request; releasing it here would let the worker start before that
+      // response finishes or closes. Releasing our own id still wakes the
+      // queue, so the replay is picked up as soon as it is eligible.
+      release();
+    };
+
     try {
-      const response = captureResponseSchema.parse({ itemId: insertedId, status: 'queued' });
+      const response = captureResponseSchema.parse({ itemId: inserted.itemId, status: 'queued' });
       const delivered = c.json(response, 202);
-      releaseAfterResponse(c.env?.outgoing, release);
+      releaseAfterResponse(c.env?.outgoing, releaseAfterDelivery);
       return delivered;
     } catch (error) {
-      release();
+      releaseAfterDelivery();
       throw error;
     }
   });

@@ -9,6 +9,7 @@ import {
 
 import type { CaptureOcrRow, CaptureTranscriptRow } from '../db/capture-media.js';
 import { narrowDataApiError } from '../errors.js';
+import { cleanupInstagramAttempt } from './instagram-download.js';
 import { hasSupportedInstagramPath } from './source.js';
 
 export interface CaptureScanRow {
@@ -103,6 +104,23 @@ export class CheckpointValidationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'CheckpointValidationError';
+  }
+}
+
+/**
+ * The attempt directory is still present. The worker keeps the obligation,
+ * skips the row until removal succeeds, and never writes a `done` terminal
+ * while it is unresolved. A non-done outcome is written immediately and the
+ * cleanup obligation is retried independently.
+ */
+export class CaptureCleanupPending extends Error {
+  constructor(
+    readonly directory: string,
+    readonly outcome: CaptureOutcome | null = null,
+    options?: { cause?: unknown },
+  ) {
+    super('Capture temp cleanup is pending', options);
+    this.name = 'CaptureCleanupPending';
   }
 }
 
@@ -359,10 +377,17 @@ interface RetainedTerminal {
   invalid: boolean;
 }
 
+interface CleanupBlock {
+  directory: string;
+  terminal: TerminalWrite | null;
+  target: CaptureTarget | null;
+}
+
 class SupabaseCaptureWorker implements CaptureWorker {
   private readonly reserved = new Set<string>();
   private readonly active = new Set<string>();
   private readonly retained = new Map<string, RetainedTerminal>();
+  private readonly cleanupBlocked = new Map<string, CleanupBlock>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private inFlight: Promise<void> | null = null;
   private draining = false;
@@ -373,6 +398,7 @@ class SupabaseCaptureWorker implements CaptureWorker {
     private readonly store: CaptureStore,
     private readonly runCapture: RunCapture,
     private readonly intervalMs: number,
+    private readonly cleanup: (directory: string) => Promise<void>,
   ) {}
 
   reserve(itemId: string): void {
@@ -439,6 +465,8 @@ class SupabaseCaptureWorker implements CaptureWorker {
 
   private async doDrain(): Promise<void> {
     if (this.stopped) return;
+    await this.retryCleanupBlocks();
+    if (this.stopped) return;
     const retried = await this.retryRetained();
     if (!retried || this.stopped) return;
 
@@ -451,13 +479,35 @@ class SupabaseCaptureWorker implements CaptureWorker {
       for (const row of batch) {
         if (this.stopped) return;
         afterId = row.id;
-        if (this.reserved.has(row.id) || this.active.has(row.id) || this.retained.has(row.id)) {
+        if (
+          this.reserved.has(row.id) ||
+          this.active.has(row.id) ||
+          this.retained.has(row.id) ||
+          this.cleanupBlocked.has(row.id)
+        ) {
           continue;
         }
         await this.processRow(row);
       }
 
       if (batch.length < SCAN_BATCH_SIZE) return;
+    }
+  }
+
+  private async retryCleanupBlocks(): Promise<void> {
+    for (const [id, entry] of [...this.cleanupBlocked]) {
+      if (this.stopped) return;
+      try {
+        await this.cleanup(entry.directory);
+      } catch (error) {
+        logSwallowedError('cleanup', error);
+        continue;
+      }
+
+      this.cleanupBlocked.delete(id);
+      if (entry.terminal !== null && entry.target !== null) {
+        await this.writeTerminal(entry.target, entry.terminal, false);
+      }
     }
   }
 
@@ -520,6 +570,41 @@ class SupabaseCaptureWorker implements CaptureWorker {
       try {
         outcome = await this.runCapture(claim.item, checkpoint);
       } catch (error) {
+        if (error instanceof CaptureCleanupPending) {
+          const target = targetOf(current);
+          const block: CleanupBlock = {
+            directory: error.directory,
+            terminal: null,
+            target: null,
+          };
+          this.cleanupBlocked.set(current.id, block);
+
+          let cleaned = false;
+          try {
+            await this.cleanup(error.directory);
+            cleaned = true;
+            this.cleanupBlocked.delete(current.id);
+          } catch {
+            // Keep the block; the next drain retries before any row work.
+          }
+
+          if (lost) return;
+          if (error.outcome === null) {
+            if (storageFailure) throw new DrainHalted();
+            return;
+          }
+
+          const terminal = buildTerminal(current, error.outcome);
+          if (error.outcome.kind === 'done' && !cleaned) {
+            block.terminal = terminal;
+            block.target = target;
+            return;
+          }
+
+          await this.writeTerminal(target, terminal, false);
+          return;
+        }
+
         if (error instanceof ClaimLostError || lost) return;
         if (error instanceof CaptureStorageError || storageFailure) throw new DrainHalted();
         outcome = {
@@ -561,11 +646,13 @@ export function createCaptureWorker(deps: {
   store: CaptureStore;
   runCapture: RunCapture;
   intervalMs?: number;
+  cleanup?: (directory: string) => Promise<void>;
 }): CaptureWorker {
   return new SupabaseCaptureWorker(
     deps.store,
     deps.runCapture,
     deps.intervalMs ?? DEFAULT_INTERVAL_MS,
+    deps.cleanup ?? cleanupInstagramAttempt,
   );
 }
 
