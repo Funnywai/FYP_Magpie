@@ -16,9 +16,43 @@ export type ContentType = 'recipe' | 'place' | 'media' | 'generic';
 export type ItemStatus = 'queued' | 'processing' | 'done' | 'needs_media' | 'failed';
 export type TranscriptStatus = 'pending' | 'processed' | 'not_applicable' | 'skipped';
 
+/** SPEC §4.1 — the fixed capture steps, in pipeline order. */
+export const CAPTURE_STEPS = ['caption', 'transcript', 'ocr'] as const;
+
+export type CaptureStep = (typeof CAPTURE_STEPS)[number];
+
+/**
+ * Intermediate capture progress. `failureReason` is always present: writers
+ * set it to null for progress and success, and to a stable nonblank machine
+ * reason for terminal `failed` or `needs_media`. The whole state may be null
+ * on new queued rows and on legacy rows that predate capture tracking.
+ */
 export interface CaptureState {
-  completedSteps: string[];
+  completedSteps: CaptureStep[];
   failureReason: string | null;
+  /**
+   * Durably reserved Instagram embed request slots for the whole capture job,
+   * 0..3. Absent means zero; the counter never resets or decreases.
+   */
+  embedRequestsUsed?: number;
+  /**
+   * A slot was reserved but its observed result is not yet safely recorded.
+   * Absent means false. A true value must fail closed on restart.
+   */
+  embedAttemptUnresolved?: boolean;
+  /**
+   * The embed shell was durably resolved and the one post-page fallback slot
+   * is pending or in flight. A resumed job starts directly in post mode; a
+   * true value together with `embedAttemptUnresolved` means the post request
+   * was sent but its result was never recorded, so the job must fail closed.
+   */
+  embedPostPagePending?: boolean;
+  /**
+   * True when this item entered the Part 4 transient video path. It survives
+   * intermediate checkpoints so a partial job is never mistaken for a
+   * caption-only image, and is cleared when the item reaches a terminal state.
+   */
+  igTransientVideo?: boolean;
 }
 
 /** SPEC §3.3 */

@@ -39,10 +39,10 @@ export function Button({ label, icon, onPress, variant = 'primary', disabled, se
       style={[{ minHeight: touch.button, opacity: disabled ? 0.4 : 1 }, style]}
     >
       {({ pressed }) => (
-        <HardShadow pressed={pressed} radius={radius.button} shadow={!ghost && !disabled}>
+        <HardShadow pressed={pressed} radius={radius.button} shadow={!ghost && !disabled} grow={false}>
           <View
             style={{
-              flexGrow: 1,
+              flexGrow: 0,
               minHeight: touch.button,
               flexDirection: 'row',
               gap: 8,

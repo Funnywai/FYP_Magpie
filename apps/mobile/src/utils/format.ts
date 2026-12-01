@@ -1,6 +1,22 @@
 import type { ItemStatus, SourcePlatform } from '@magpie/shared';
 
 import type { IconName } from '../components/Icon';
+import type { Lang } from '../i18n/strings';
+
+const MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
 
 export const platformLabel: Record<SourcePlatform, string> = {
   instagram: 'IG',
@@ -24,6 +40,29 @@ export type ConfidenceLevel = 'high' | 'mid' | 'low';
 export function confidenceLevel(percent: number): ConfidenceLevel {
   if (percent >= 80) return 'high';
   return percent >= 50 ? 'mid' : 'low';
+}
+
+/** Seconds as `m:ss`; floored and clamped at 0 (65 -> '1:05', 3599 -> '59:59'). */
+export function formatTimestamp(seconds: number): string {
+  const total = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${minutes}:${secs.toString().padStart(2, '0')}`;
+}
+
+/** The raw 0-1 confidence decides review status; the displayed percentage is rounded after. */
+export function isLowConfidence(confidence: number): boolean {
+  return confidence < 0.5;
+}
+
+export function formatDate(iso: string, lang: Lang): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso.slice(0, 10);
+
+  if (lang === 'zh') {
+    return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`;
+  }
+  return `${date.getDate()} ${MONTHS[date.getMonth()] ?? ''} ${date.getFullYear()}`;
 }
 
 // Exact registrable domains; subdomains (www., m.) are allowed, lookalikes are not.

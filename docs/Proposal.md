@@ -199,12 +199,14 @@ The following timeline assumes a **one-year academic project** (September to Apr
 | **Phase 2: Foundation and Capture Prototype** | Month 2 (Oct 2026) | Set up monorepo, CI/CD, and database schema. Build mobile app shell (share intake, saved-content list) with backend API. Implement multimodal capture pipeline (caption + speech-to-text + OCR) on a sample. | Working project skeleton, database schema deployed, capture pipeline prototype, mid-term progress report |
 | **Phase 3: Representation and Retrieval** | Month 3 (Nov 2026) | Implement multimodal representation, semantic labelling, automatic categorisation, and embeddings. Build the vector index and semantic search (natural-language and keyword/label/filter). Build retrieval UI. | End-to-end retrieval flow over a sample dataset, term-end report |
 | **Phase 4: Personalisation and Supporting Features** | Month 4–5 (Jan–Feb 2027) | Implement personalised ranking from feedback. Build map visualisation, shared collections, verifiable extraction, and weather-aware itinerary planning. | Personalised ranking module; map, collections, verifiable extraction, and itinerary features |
-| **Phase 5: Refinement and Testing** | Month 6 (Mar 2027) | UI/UX polish. Comprehensive testing (unit, integration, E2E). Performance optimisation. Small-scale user study with real saved content. Bug fixes. | Polished application, full test suite, user study results |
+| **Phase 5: Refinement and Testing** | Month 6 (Mar 2027) | UI/UX polish. Comprehensive testing (unit, integration, E2E). Performance optimisation (future cost optimisation order: per-user dedup first, then canonical content cache). Small-scale user study with real saved content. Bug fixes. | Polished application, full test suite, user study results |
 | **Phase 6: Evaluation and Report** | Month 7 (Apr 2027) | Analysis of user study data. Final report writing. Presentation preparation. | Final FYP report, presentation slides, project demonstration |
 
 > **Timeline revision (31 Oct 2026).** The Phase 2 capture pipeline prototype was not completed by the end of October and is carried into Phase 3. Phase 3 now spans November–December 2026: auth, capture and item APIs in November; representation, embeddings and semantic search in December. Phase 4–6 milestones and the final submission date are unchanged. The table above records the original plan for reference.
 >
 > **Status (12 Nov 2026).** Auth E2E is complete (backend + mobile). Capture and item APIs remain for November; representation, embeddings and semantic search for December.
+>
+> **Provider revision (30 Nov 2026).** The Part 4 implementation will use DeepSeek V4.1 Flash through OpenCode Go for OCR/vision/structured output, and Deepgram Nova-3 for speech-to-text. The currently shipped code has deterministic caption capture only; a provider smoke test on a synthetic image passed, but OCR and ASR are not wired. Gemini API / Google AI Studio is unavailable in Hong Kong and OpenRouter blocks Google models for this billing region, so Gemini is not wired at present; it remains the intended provider if access changes, and the provider abstraction keeps it swappable. The embedding provider decision is deferred to Step 5.
 
 ---
 
@@ -519,7 +521,7 @@ Represents a single stop within an itinerary day.
 - Store only the data functionally required, and avoid redistributing original videos
 - Delete original media after processing, retaining only derived data and thumbnails
 - Document data handling practices in accordance with university ethics guidelines
-- Restrict server-side fetching to a bounded transient path: one logical embed fetch (initial attempt plus bounded retries) per explicitly shared URL, transient media processing in OS temp storage, deletion within the same request, and no in-app playback or public URLs.
+- Restrict server-side fetching to a bounded transient path: one logical embed fetch plus at most one canonical post-page fallback (bounded retries) per explicitly shared URL, transient media processing in OS temp storage, deletion within the same request, and no in-app playback or public URLs.
 - Publish terms that place the rights warranty on the user and operate a monitored takedown channel that removes derived data, not only the media.
 
 ### 10.3 AI Extraction Quality and Hallucination

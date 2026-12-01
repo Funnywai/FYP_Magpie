@@ -57,10 +57,13 @@ select is(
   'the owner sees every membership row'
 );
 
+-- Saved items are server-only writes; seed the fixtures as the service role.
+set local role service_role;
 insert into public.saved_items (id, user_id, source_url, source_platform, title)
 values ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
         '11111111-1111-1111-1111-111111111111',
         'https://youtube.com/watch?v=owner', 'youtube', 'Owner item');
+set local role authenticated;
 
 select results_eq(
   $$insert into public.collection_items (collection_id, item_id, added_by, order_index)
@@ -114,10 +117,12 @@ select is(
   'a viewer can read link rows'
 );
 
+set local role service_role;
 insert into public.saved_items (id, user_id, source_url, source_platform, title)
 values ('dddddddd-dddd-dddd-dddd-dddddddddddd',
         '33333333-3333-3333-3333-333333333333',
         'https://youtube.com/watch?v=viewer', 'youtube', 'Viewer item');
+set local role authenticated;
 
 select throws_ok(
   $$insert into public.collection_items (collection_id, item_id, added_by)
@@ -148,6 +153,7 @@ select is_empty(
 -- --- Editor: link own items, reorder, remove; no metadata changes --------
 set local request.jwt.claim.sub = '22222222-2222-2222-2222-222222222222';
 
+set local role service_role;
 insert into public.saved_items (id, user_id, source_url, source_platform, title)
 values
   ('cccccccc-cccc-cccc-cccc-cccccccccccc',
@@ -156,6 +162,7 @@ values
   ('cccccccc-cccc-cccc-cccc-cccccccccccd',
    '22222222-2222-2222-2222-222222222222',
    'https://youtube.com/watch?v=editor2', 'youtube', 'Editor item 2');
+set local role authenticated;
 
 select results_eq(
   $$insert into public.collection_items (collection_id, item_id, added_by)

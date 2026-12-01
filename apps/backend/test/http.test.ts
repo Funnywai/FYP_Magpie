@@ -91,6 +91,23 @@ describe('createHttpClient', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(2);
   });
 
+  it('logs nested fetch error codes without query strings', async () => {
+    const cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' });
+    const fetchError = new TypeError('fetch failed', { cause });
+    const fetchImpl = vi.fn().mockRejectedValue(fetchError);
+    const client = createHttpClient({ fetchImpl, retries: 0 });
+
+    await expect(
+      client('https://example.test/resource?api_key=secret', { method: 'POST' }),
+    ).rejects.toBe(fetchError);
+
+    const logged = vi.mocked(console.warn).mock.calls.flat().join(' ');
+    expect(logged).toContain('fetch failed');
+    expect(logged).toContain('other side closed');
+    expect(logged).toContain('UND_ERR_SOCKET');
+    expect(logged).not.toContain('api_key=secret');
+  });
+
   it('aborts a request that exceeds the timeout', async () => {
     const fetchImpl = vi.fn().mockImplementation((_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       return new Promise((_resolve, reject) => {

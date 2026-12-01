@@ -21,10 +21,11 @@ import { useKeyboardHeight } from '../hooks/useKeyboardHeight';
 import type { Item } from '../mocks/items';
 import type { RootNav } from '../navigation/types';
 import { useItems } from '../state/ItemsProvider';
+import { createLatestRequestGate } from '../state/latest-request';
 import { border, radius } from '../theme/tokens';
 import { useLayout } from '../theme/useLayout';
 import { useTheme } from '../theme/useTheme';
-import { homeListMode, showsItemCount, showsMoreNotice } from './home-list';
+import { homeListMode, homeShowsSkeletons, showsItemCount, showsMoreNotice } from './home-list';
 
 type FilterKey = 'all' | 'recipe' | 'place' | 'media' | 'processing';
 
@@ -72,19 +73,31 @@ export function HomeScreen() {
   const [query, setQuery] = useState('');
   const [refreshing, setRefreshing] = useState(false);
   const [menu, setMenu] = useState<Item | null>(null);
-  // Held in a ref so unmounting mid-refresh cancels the timer.
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  const mounted = useRef(true);
+  const refreshGate = useRef(createLatestRequestGate()).current;
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      refreshGate.invalidate();
+    };
+  }, [refreshGate]);
 
-  // Pull to refresh: show skeletons for at least 1s while the real list reloads.
+  // The newest pull owns the spinner; an older one cannot clear it early.
   const refresh = () => {
+    const request = refreshGate.begin();
     setRefreshing(true);
-    void reload();
-    timer.current = setTimeout(() => setRefreshing(false), 1000);
+    void reload().finally(() => {
+      if (mounted.current && refreshGate.isCurrent(request)) setRefreshing(false);
+    });
   };
 
-  // Skeleton shows for pull-to-refresh, the Settings preview, or a live fetch.
-  const loading = refreshing || demo === 'loading' || itemsLoading;
+  const loading = homeShowsSkeletons({
+    demoLoading: demo === 'loading',
+    itemsLoading,
+    refreshing,
+    hasLoaded,
+  });
   // Empty preview shows no rows regardless of the filter/query.
   const shown = demo === 'empty' ? [] : items.filter((it) => matches(it, filter) && matchesQuery(it, query));
   // Demo empty is a deliberate preview of a known empty result, not a pending load.
@@ -153,7 +166,7 @@ export function HomeScreen() {
           message={hasLoaded ? s.staleError : s.itemsLoadError}
           onRetry={() => {
             setDemo('ready');
-            reload();
+            void reload();
           }}
         />
       )}
@@ -161,6 +174,7 @@ export function HomeScreen() {
   );
 
   // ListEmptyComponent doubles as the skeleton host while loading.
+  // `undefined` (not `null`) keeps this assignable to RN 0.88's ListEmptyComponent type.
   const empty =
     mode === 'loading' ? (
       <View>
@@ -168,7 +182,7 @@ export function HomeScreen() {
           <SkeletonCard key={i} />
         ))}
       </View>
-    ) : mode === 'error' ? null : (
+    ) : mode === 'error' ? undefined : (
       <EmptyState
         // Items exist but nothing matches: say "no matches" rather than the first-use copy.
         title={noMatch ? s.noMatchTitle : s.emptyTitle}

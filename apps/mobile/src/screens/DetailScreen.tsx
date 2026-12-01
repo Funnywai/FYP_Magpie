@@ -1,8 +1,9 @@
-import { useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
-import { useState, type ReactNode } from 'react';
-import { Linking, Pressable, ScrollView, TextInput, View } from 'react-native';
+import { useFocusEffect, useNavigation, useRoute, type RouteProp } from '@react-navigation/native';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Image, Linking, Pressable, ScrollView, View } from 'react-native';
 
-import { BottomSheet } from '../components/BottomSheet';
+import { uuidSchema, type ItemDetailResponse } from '@magpie/shared';
+
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -16,12 +17,22 @@ import { Tag } from '../components/Tag';
 import { Thumb } from '../components/Thumb';
 import { Txt } from '../components/Txt';
 import { useLang } from '../i18n/LangProvider';
-import type { Field } from '../mocks/items';
+import { getItemDetail, getItemThumbnailUrl } from '../lib/api';
 import type { RootNav, RootParamList } from '../navigation/types';
+import { isTerminalStatus } from '../state/capture-poll';
+import { catchUpDecision, detailFailureOutcome } from '../state/detail-view';
+import { failureFor, toUiItem } from '../state/item-mapper';
 import { useItems } from '../state/ItemsProvider';
-import { border, fonts, radius, typography } from '../theme/tokens';
+import { border, radius } from '../theme/tokens';
 import { useLayout } from '../theme/useLayout';
 import { useTheme } from '../theme/useTheme';
+import { formatDate, formatTimestamp, platformLabel } from '../utils/format';
+
+type DetailState =
+  | { kind: 'loading' }
+  | { kind: 'loaded'; detail: ItemDetailResponse; stale: boolean }
+  | { kind: 'notFound' }
+  | { kind: 'error' };
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -38,17 +49,153 @@ export function DetailScreen() {
   const nav = useNavigation<RootNav>();
   const { id } = useRoute<RouteProp<RootParamList, 'Detail'>>().params;
   const { colors } = useTheme();
-  const { s, loc } = useLang();
-  const { items, demo, setDemo, react, toggleSave, correct } = useItems();
+  const { s, loc, lang } = useLang();
+  const { items, reload } = useItems();
   // Stack screen: all four safe-area insets apply.
   const L = useLayout(false);
-  // `editing` is the field being edited (null = sheet closed); `draft` is the text box value.
-  const [editing, setEditing] = useState<Field | null>(null);
-  const [draft, setDraft] = useState('');
+  // An invalid route id is a not-found, and must never reach the network.
+  const validId = uuidSchema.safeParse(id).success;
+  const [state, setState] = useState<DetailState>({ kind: 'loading' });
+  const [refreshing, setRefreshing] = useState(false);
+  const [thumbnail, setThumbnail] = useState<{ itemId: string; url: string } | null>(null);
   // Transcript starts expanded so the evidence is visible without an extra tap.
   const [openTranscript, setOpenTranscript] = useState(true);
-  // Looked up by id so reactions and corrections show up instantly.
-  const item = items.find((it) => it.id === id);
+  // Aborting this controller cancels the focused read or a superseded retry.
+  const controllerRef = useRef<AbortController | null>(null);
+  // Last successfully loaded detail, kept so a failed refresh can stay on screen.
+  const snapshotRef = useRef<ItemDetailResponse | null>(null);
+  // Guards the Home catch-up effect against reloading for the same status twice.
+  const catchUpRef = useRef<string | null>(null);
+  // Keeps one catch-up read in flight without marking the transition as done early.
+  const catchUpPending = useRef<string | null>(null);
+  // A newer refresh owns the button state, so an older one cannot re-enable it.
+  const refreshId = useRef(0);
+
+  const fetchDetail = useCallback(
+    async (showLoading: boolean) => {
+      if (!validId) return;
+      controllerRef.current?.abort();
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      if (showLoading) setState({ kind: 'loading' });
+
+      try {
+        const detail = await getItemDetail(id, controller.signal);
+        if (controller.signal.aborted || controllerRef.current !== controller) return;
+        if (detail.item.id !== id) {
+          snapshotRef.current = null;
+          setState({ kind: 'error' });
+          return;
+        }
+        snapshotRef.current = detail;
+        setState({ kind: 'loaded', detail, stale: false });
+      } catch (error) {
+        if (controller.signal.aborted || controllerRef.current !== controller) return;
+        const snapshot = snapshotRef.current;
+        const outcome = detailFailureOutcome({
+          error,
+          routeId: id,
+          snapshotId: snapshot?.item.id ?? null,
+        });
+        if (outcome === 'notFound') {
+          snapshotRef.current = null;
+          setState({ kind: 'notFound' });
+          return;
+        }
+        if (outcome === 'stale' && snapshot) {
+          setState({ kind: 'loaded', detail: snapshot, stale: true });
+          return;
+        }
+        setState({ kind: 'error' });
+      }
+    },
+    [id, validId],
+  );
+
+  const loadedItem = state.kind === 'loaded' ? state.detail.item : null;
+  const loadedItemId = loadedItem?.id ?? null;
+  const loadedOwnerId = loadedItem?.userId ?? null;
+  const loadedStatus = loadedItem?.status ?? null;
+
+  useEffect(() => {
+    if (loadedItemId === null || loadedOwnerId === null) return;
+    const controller = new AbortController();
+    let active = true;
+    void getItemThumbnailUrl(loadedItemId, loadedOwnerId, controller.signal)
+      .then((url) => {
+        if (!active) return;
+        setThumbnail(url === null ? null : { itemId: loadedItemId, url });
+      })
+      .catch(() => {
+        if (active) {
+          setThumbnail((current) => (current?.itemId === loadedItemId ? current : null));
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [loadedItemId, loadedOwnerId, loadedStatus]);
+
+  const thumbnailUrl = thumbnail?.itemId === id ? thumbnail.url : null;
+
+  // Fetch on focus; a blur or an id change aborts the read. No polling loop here.
+  useFocusEffect(
+    useCallback(() => {
+      if (!validId) return;
+      const hadSnapshot = snapshotRef.current?.item.id === id;
+      void fetchDetail(!hadSnapshot);
+      return () => {
+        controllerRef.current?.abort();
+      };
+    }, [id, validId, fetchDetail]),
+  );
+
+  // When the server has reached a terminal state, refresh the Home list once.
+  const loadedDetail = state.kind === 'loaded' && state.detail.item.id === id ? state.detail : null;
+  const homeRow = items.find((it) => it.id === id);
+  useEffect(() => {
+    if (!loadedDetail || !homeRow) return;
+    const status = loadedDetail.item.status;
+    const decision = catchUpDecision({
+      id,
+      detailStatus: status,
+      homeStatus: homeRow.status,
+      lastKey: catchUpRef.current,
+      detailTerminal: isTerminalStatus(status),
+    });
+    if (!decision.should || catchUpPending.current === decision.key) return;
+
+    catchUpPending.current = decision.key;
+    let cancelled = false;
+    void reload().then((ok) => {
+      if (catchUpPending.current === decision.key) catchUpPending.current = null;
+      if (ok && !cancelled) catchUpRef.current = decision.key;
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadedDetail, homeRow, reload, id]);
+
+  // The refresh button re-reads only this item; it never posts or starts a poll.
+  const refreshStatus = async () => {
+    const id = refreshId.current + 1;
+    refreshId.current = id;
+    setRefreshing(true);
+    try {
+      await fetchDetail(false);
+    } finally {
+      if (refreshId.current === id) setRefreshing(false);
+    }
+  };
+
+  // Never show a snapshot that belongs to a different route id.
+  const view: DetailState =
+    !validId
+      ? { kind: 'notFound' }
+      : state.kind === 'loaded' && state.detail.item.id !== id
+        ? { kind: 'loading' }
+        : state;
 
   // 48px bordered back control; the OS gesture / hardware back also works.
   const back = (
@@ -57,103 +204,124 @@ export function DetailScreen() {
     </Pressable>
   );
 
-  // Pending items have no extracted data yet; show placeholders instead of empty sections.
-  // Queued/processing items and the loading preview share the placeholder UI.
-  const pending = item?.status === 'queued' || item?.status === 'processing' || demo === 'loading';
+  const body = (): ReactNode => {
+    if (view.kind === 'loading') {
+      return (
+        <View accessible accessibilityLabel={s.loading} style={{ gap: 8 }}>
+          <Skeleton height={20} />
+          <Skeleton height={20} width="70%" />
+          <Skeleton height={72} />
+        </View>
+      );
+    }
+    if (view.kind === 'notFound') {
+      return <EmptyState title={s.notFoundTitle} hint={s.notFoundHint} actionLabel={s.back} onAction={() => nav.goBack()} />;
+    }
+    if (view.kind === 'error') {
+      return <ErrorBanner message={s.loadError} onRetry={() => void fetchDetail(true)} />;
+    }
 
-  // Body picks one of: not found, error, or the full detail.
-  const body = () => {
-    if (!item || demo === 'empty') return <EmptyState title={s.notFoundTitle} hint={s.notFoundHint} actionLabel={s.back} onAction={() => nav.goBack()} />;
-    if (demo === 'error') return <ErrorBanner message={s.loadError} onRetry={() => setDemo('ready')} />;
+    const { detail, stale } = view;
+    const item = detail.item;
+    const pending = item.status === 'queued' || item.status === 'processing';
+    const failure = failureFor(item);
+    const savedDate = formatDate(item.createdAt, lang);
+    const updatedDate = formatDate(item.updatedAt, lang);
+    const caption = item.caption?.trim() ? item.caption : null;
+
     return (
       <>
-        <HardShadow>
-          {/* Hero keeps 16:9 on every width; the shadow wraps the border. */}
-          <Thumb item={item} ratio={16 / 9} />
+        <HardShadow grow={false}>
+          {thumbnailUrl ? (
+            <View
+              style={{
+                borderWidth: border.width,
+                borderColor: colors.ink,
+                borderRadius: radius.tag,
+                overflow: 'hidden',
+                aspectRatio: 16 / 9,
+              }}
+            >
+              <Image
+                source={{ uri: thumbnailUrl }}
+                style={{ width: '100%', height: '100%' }}
+                resizeMode="cover"
+                accessibilityLabel={s.thumbnail}
+                accessibilityIgnoresInvertColors
+                onError={() => {
+                  setThumbnail((current) => (current?.itemId === item.id ? null : current));
+                }}
+              />
+            </View>
+          ) : (
+            <Thumb item={toUiItem(item)} ratio={16 / 9} />
+          )}
         </HardShadow>
         {/* Opening the original post is the one outward link, and it only calls the OS. */}
-        <Button label={s.openOriginal} variant="ghost" accessibilityHint={s.openOriginalHint} onPress={() => void Linking.openURL(item.url).catch(() => undefined)} style={{ alignSelf: 'flex-start' }} />
+        <Button label={s.openOriginal} variant="ghost" accessibilityHint={s.openOriginalHint} onPress={() => void Linking.openURL(item.sourceUrl).catch(() => undefined)} style={{ alignSelf: 'flex-start' }} />
         <Txt type="title" accessibilityRole="header">
-          {item.title}
+          {item.title?.trim() || item.sourceUrl}
         </Txt>
         <Txt type="caption" color="textSecondary">
-          {loc(item.meta)}
+          {`${s.platformName}: ${platformLabel[item.sourcePlatform]} · ${s.contentLabel[item.contentType]}`}
+        </Txt>
+        <Txt type="caption" color="textSecondary">
+          {`${s.savedAt(savedDate)} · ${s.updatedAt(updatedDate)}`}
         </Txt>
         <StatusPill status={item.status} />
-        {item.failure && (
+        {stale && (
+          <Txt type="body" color="textSecondary">
+            {s.detailStale}
+          </Txt>
+        )}
+        {failure && (
           <View accessible style={{ gap: 4, padding: 12, backgroundColor: colors.surface, borderWidth: border.width, borderColor: colors.dangerText, borderRadius: radius.card }}>
             {/* Icon beside the text, never inside it (native <Text> cannot host SVG). */}
             <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 6 }}>
               <Icon name="alert" size={18} color="dangerText" />
               <Txt type="body" bold color="dangerText" style={{ flex: 1 }}>
-                {loc(item.failure.reason)}
+                {loc(failure.reason)}
               </Txt>
             </View>
-            <Txt type="body">{s.nextStep}{loc(item.failure.next)}</Txt>
+            <Txt type="body">{s.nextStep}{loc(failure.next)}</Txt>
           </View>
         )}
         {pending && (
-          <View accessible accessibilityLabel={s.processingA11y} style={{ gap: 8 }}>
-            <Skeleton height={20} />
-            <Skeleton height={20} width="70%" />
-            <Skeleton height={72} />
+          <View style={{ gap: 8 }}>
+            <Txt type="body" color="textSecondary">
+              {s.processingA11y}
+            </Txt>
+            <Button label={s.refreshStatus} variant="secondary" disabled={refreshing} onPress={() => void refreshStatus()} style={{ alignSelf: 'flex-start' }} />
           </View>
         )}
-        {!pending && item.highlights.length > 0 && (
-          // Each highlight starts with an AI sticker so provenance is explicit.
-          <Section title={s.highlights}>
-            {item.highlights.map((h) => (
-              <View key={h} style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 8 }}>
-                <Tag sparkle>AI</Tag>
-                <Txt type="body" style={{ flex: 1 }}>
-                  {h}
-                </Txt>
-              </View>
-            ))}
+        {caption !== null && (
+          <Section title={s.caption}>
+            <Txt type="body">{caption}</Txt>
           </Section>
         )}
-        {/* Tapping a field opens the edit sheet seeded with its current value. */}
-        {!pending && item.fields.length > 0 && (
+        {detail.fields.length > 0 && (
           <Section title={s.fields}>
-            {item.fields.map((f) => (
-              <FieldRow
-                key={f.id}
-                field={f}
-                onPress={() => {
-                  setDraft(f.value);
-                  setEditing(f);
-                }}
-              />
+            {detail.fields.map((f) => (
+              <FieldRow key={f.id} field={f} />
             ))}
           </Section>
         )}
-        {/* Done but empty (caption-only clip or a fresh save): say so instead of rendering nothing. */}
-        {!pending && item.status === 'done' && item.highlights.length === 0 && item.fields.length === 0 && (
-          <Txt type="body" color="textSecondary">
-            {s.noDetailsYet}
-          </Txt>
-        )}
-        {!pending && item.status === 'done' && item.transcriptStatus === 'skipped' && (
-          <Txt type="body" color="textSecondary">
-            {s.speechNotProcessed}
-          </Txt>
-        )}
-        {!pending && item.transcript.length > 0 && (
+        {detail.transcript.length > 0 && (
           // Collapsible; the expanded state is announced to screen readers.
           <Section title={s.transcript}>
             <Pressable accessibilityRole="button" accessibilityLabel={`${openTranscript ? s.collapse : s.expand} ${s.transcript}`} accessibilityState={{ expanded: openTranscript }} onPress={() => setOpenTranscript((o) => !o)} style={{ minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Icon name={openTranscript ? 'chevronDown' : 'chevronRight'} size={20} />
               <Txt type="body" bold>
-                {openTranscript ? s.collapse : s.expand} ({s.segments(item.transcript.length)})
+                {openTranscript ? s.collapse : s.expand} ({s.segments(detail.transcript.length)})
               </Txt>
             </Pressable>
             {openTranscript &&
-              item.transcript.map((seg) => (
-                <View key={seg.at} accessible accessibilityLabel={`${seg.at}, ${s.langTag[seg.lang]}: ${seg.text}`} style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 8 }}>
+              detail.transcript.map((seg) => (
+                <View key={seg.id} accessible accessibilityLabel={`${formatTimestamp(seg.startSeconds)}, ${s.langTag[seg.language]}: ${seg.text}`} style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start', gap: 8 }}>
                   <Txt type="caption" mono color="textSecondary">
-                    {seg.at}
+                    {formatTimestamp(seg.startSeconds)}
                   </Txt>
-                  <Tag>{s.langTag[seg.lang]}</Tag>
+                  <Tag>{s.langTag[seg.language]}</Tag>
                   <Txt type="body" style={{ flexBasis: 160, flexGrow: 1, flexShrink: 1 }}>
                     {seg.text}
                   </Txt>
@@ -161,11 +329,21 @@ export function DetailScreen() {
               ))}
           </Section>
         )}
+        {item.transcriptStatus === 'skipped' && (
+          <Txt type="body" color="textSecondary">
+            {s.speechNotProcessed}
+          </Txt>
+        )}
+        {item.status === 'done' && detail.fields.length === 0 && detail.transcript.length === 0 && (
+          <Txt type="body" color="textSecondary">
+            {s.noDetailsYet}
+          </Txt>
+        )}
       </>
     );
   };
 
-  // Fixed layout: back row, scrolling body, pinned action bar.
+  // Fixed layout: back row then scrolling body; no pinned action bar.
   return (
     <Screen>
       <View style={{ paddingLeft: L.padLeft, paddingRight: L.padRight, paddingVertical: 8 }}>{back}</View>
@@ -173,38 +351,6 @@ export function DetailScreen() {
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingLeft: L.padLeft, paddingRight: L.padRight, paddingBottom: 24, gap: 16, width: '100%', maxWidth: 720 + L.gutter * 2, alignSelf: 'center' }}>
         {body()}
       </ScrollView>
-      {item && demo === 'ready' && (
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, paddingTop: 12, paddingHorizontal: L.gutter, paddingLeft: L.padLeft, paddingRight: L.padRight, paddingBottom: L.insets.bottom + 8, backgroundColor: colors.surface, borderTopWidth: border.width, borderColor: colors.ink }}>
-          {/* Action bar wraps instead of overflowing at large text sizes. */}
-          <Button icon="thumbUp" accessibilityLabel={s.like} variant="secondary" selected={item.reaction === 'like'} onPress={() => react(item.id, 'like')} style={{ flexGrow: 1, flexBasis: 72 }} />
-          <Button icon="thumbDown" accessibilityLabel={s.dislike} variant="secondary" selected={item.reaction === 'dislike'} onPress={() => react(item.id, 'dislike')} style={{ flexGrow: 1, flexBasis: 72 }} />
-          <Button icon="star" label={item.saved ? s.saved : s.addSave} selected={item.saved} onPress={() => toggleSave(item.id)} style={{ flexGrow: 3, flexBasis: 140 }} />
-        </View>
-      )}
-      {/* Saving only touches local state: confidence becomes 100 and the Corrected tag appears. */}
-      <BottomSheet visible={editing !== null} onClose={() => setEditing(null)} title={s.editTitle(editing ? loc(editing.label) : '')}>
-        <Txt type="caption" color="textSecondary" mono>
-          {editing?.evidence}
-        </Txt>
-        <TextInput
-          accessibilityLabel={s.editInput(editing ? loc(editing.label) : '')}
-          value={draft}
-          onChangeText={setDraft}
-          autoFocus
-          multiline
-          maxFontSizeMultiplier={2}
-          style={{ minHeight: 48, padding: 12, fontFamily: fonts.sans, fontSize: typography.body.fontSize, color: colors.text, backgroundColor: colors.background, borderWidth: border.width, borderColor: colors.ink, borderRadius: radius.input }}
-        />
-        <Button
-          label={s.save}
-          disabled={draft.trim() === ''}
-          onPress={() => {
-            if (item && editing) correct(item.id, editing.id, draft.trim());
-            setEditing(null);
-          }}
-        />
-        <Button label={s.cancel} variant="secondary" onPress={() => setEditing(null)} />
-      </BottomSheet>
     </Screen>
   );
 }

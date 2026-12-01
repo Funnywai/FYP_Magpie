@@ -37,6 +37,21 @@ function wait(ms: number): Promise<void> {
   });
 }
 
+function describeError(error: unknown): string {
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 3 && current !== undefined && current !== null; depth += 1) {
+    if (!(current instanceof Error)) {
+      parts.push(typeof current === 'string' ? current : 'non-error cause');
+      break;
+    }
+    const code = (current as { code?: unknown }).code;
+    parts.push(`${current.name}: ${current.message}${typeof code === 'string' ? ` [${code}]` : ''}`);
+    current = (current as { cause?: unknown }).cause;
+  }
+  return parts.join(' <- ');
+}
+
 /**
  * Single outbound HTTP path: per-attempt timeout, bounded retries with
  * exponential backoff for idempotent requests, and status/duration logging.
@@ -83,9 +98,7 @@ export function createHttpClient(options: HttpClientOptions = {}): Fetch {
       } catch (error) {
         clearTimeout(timer);
         console.warn(
-          `[http] ${method} ${logUrl} failed after ${Date.now() - startedAt}ms (attempt ${attempt}/${attempts}): ${
-            error instanceof Error ? error.message : 'unknown error'
-          }`,
+          `[http] ${method} ${logUrl} failed after ${Date.now() - startedAt}ms (attempt ${attempt}/${attempts}): ${describeError(error)}`,
         );
         if (callerAbort?.aborted || attempt === attempts) throw error;
         await wait(baseDelayMs * 2 ** (attempt - 1));

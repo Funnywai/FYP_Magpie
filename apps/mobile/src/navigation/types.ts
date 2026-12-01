@@ -17,7 +17,7 @@ export type RootParamList = {
   Signup: undefined;
   Main: NavigatorScreenParams<TabParamList> | undefined;
   Detail: { id: string };
-  Share: undefined;
+  Share: { url?: string } | undefined;
 };
 
 export type RootNav = NativeStackNavigationProp<RootParamList>;

@@ -2,10 +2,10 @@
   "expo": {
     "name": "Magpie",
     "slug": "magpie",
+    "scheme": "magpie",
     "version": "0.0.0",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
-    "newArchEnabled": true,
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "hk.cuhk.magpie",
@@ -16,7 +16,20 @@
     },
     "plugins": [
       "expo-font",
-      "expo-secure-store"
+      "expo-secure-store",
+      "expo-status-bar",
+      [
+        "expo-share-intent",
+        {
+          "disableAndroid": true,
+          "iosShareExtensionName": "MagpieShare",
+          "iosAppGroupIdentifier": "group.hk.cuhk.magpie",
+          "iosActivationRules": {
+            "NSExtensionActivationSupportsWebURLWithMaxCount": 1,
+            "NSExtensionActivationSupportsWebPageWithMaxCount": 1
+          }
+        }
+      ]
     ]
   }
 }

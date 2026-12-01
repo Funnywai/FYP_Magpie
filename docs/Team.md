@@ -19,7 +19,7 @@
 | State management, data fetching | ✅ | ✅ API contract | Yes |
 | Capture pipeline (URL resolve, ffmpeg, media) | | ✅ | |
 | ASR (Deepgram, Cantonese) | | ✅ | |
-| OCR / visual understanding (Gemini) | | ✅ | |
+| OCR / visual understanding (OpenCode Go DeepSeek V4.1 Flash selected for Part 4; Gemini intended) | | ✅ | |
 | Representation, semantic labels, highlights | | ✅ | |
 | Embedding + pgvector index | | ✅ | |
 | Semantic search API | | ✅ | Agree contract together |
@@ -44,7 +44,7 @@
 |---|---|---|
 | **1. Planning (Sep)** | Requirements, UX sketches, feature list | System architecture, data model, technical validation |
 | **2. Foundation (Oct) — foundation completed; capture deferred** | App shell, share intake, saved-list UI (mock data) | Monorepo, CI, DB schema + RLS, shared types. Capture pipeline deferred to Phase 3. |
-| **3. Capture + Retrieval (Nov–Dec)** | Search UI, filters, item-detail integration; capture UI states | Auth E2E — completed; capture pipeline (caption/ASR/OCR) for one platform; representation, categorisation, highlights, embeddings, vector index, search API |
+| **3. Capture + Retrieval (Nov–Dec)** | Search UI, filters, item-detail integration; capture UI states | Auth E2E — completed; Part 3 deterministic caption capture — shipped; ASR/OCR — Part 4 pending; representation, categorisation, highlights, embeddings, vector index, search API |
 | **4. Features (Jan–Feb)** | Map, collections UI, itinerary UI, correction UI | Personalised ranking, itinerary algorithm, weather integration, collections API |
 | **5. Testing (Mar)** | UI polish, running user testing | Performance optimisation, integration testing, bug fixes |
 | **6. Report (Apr)** | Demo app, poster | Data analysis, experimental results, technical report chapters |
