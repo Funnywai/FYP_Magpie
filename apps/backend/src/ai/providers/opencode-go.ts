@@ -264,7 +264,9 @@ async function readSseCompletion(
     if (fields.data === null || fields.data === '') return null;
     const detail = applySseData(fields.data, state);
     if (detail !== null) return { ok: false, detail };
-    return state.sawDone ? finalizeSse(state) : null;
+    // [DONE] only marks the SSE terminator. Keep reading until the HTTP body
+    // ends normally so trailing errors, oversized tails, and disconnects fail.
+    return null;
   };
 
   try {

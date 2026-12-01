@@ -128,6 +128,86 @@ function ocrContent(frames: Array<{ frameIndex: number; text: string }>): string
   return JSON.stringify({ frames });
 }
 
+const FIVE_FRAME_RESULTS = Array.from({ length: 5 }, (_, index) => ({
+  frameIndex: index,
+  text: `frame ${index}`,
+}));
+
+function fiveFrameDonePrefix(): string {
+  return (
+    `data: ${JSON.stringify({ choices: [{ delta: { content: ocrContent(FIVE_FRAME_RESULTS) } }] })}\n\n` +
+    `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+    'data: [DONE]\n\n'
+  );
+}
+
+function fiveFrameInput() {
+  return {
+    sessionId: 's',
+    frames: FIVE_FRAME_RESULTS.map((frame) => ({
+      index: frame.frameIndex,
+      jpeg: Uint8Array.from([frame.frameIndex]),
+    })),
+  };
+}
+
+function chunkedSseResponse(chunks: string[]): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(new TextEncoder().encode(chunk));
+      }
+      controller.close();
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function disconnectAfterSse(text: string): Response {
+  const encoder = new TextEncoder();
+  let sent = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (!sent) {
+        sent = true;
+        controller.enqueue(encoder.encode(text));
+        return;
+      }
+      controller.error(new Error('socket closed'));
+    },
+  });
+  return new Response(body, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function stallingSseFetch(text: string): typeof fetch {
+  const encoder = new TextEncoder();
+  return async (_input, init) => {
+    const signal = init?.signal;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(text));
+        const fail = () => {
+          const error = new Error('aborted');
+          error.name = 'AbortError';
+          controller.error(error);
+        };
+        if (signal?.aborted) fail();
+        else signal?.addEventListener('abort', fail, { once: true });
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  };
+}
+
 function parsedBody(call: FetchCall | undefined): OcrRequestBody {
   if (call === undefined) throw new Error('missing call');
   return JSON.parse(String(call.init.body)) as OcrRequestBody;
@@ -284,6 +364,14 @@ describe('createOpenCodeGoOcrClient', () => {
     expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'network' });
   });
 
+  it('maps a disconnect after [DONE] to network', async () => {
+    const { fetchImpl } = recordingFetch(async () => disconnectAfterSse(fiveFrameDonePrefix()));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'network' });
+  });
+
   it('rejects a stream that ends without a finish reason or DONE marker', async () => {
     const { fetchImpl } = recordingFetch(async () =>
       sseResponse([
@@ -350,6 +438,15 @@ describe('createOpenCodeGoOcrClient', () => {
       sessionId: 's',
       frames: [{ index: 0, jpeg: Uint8Array.from([1]) }],
     });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('rejects a named SSE error event after [DONE]', async () => {
+    const body = fiveFrameDonePrefix() + 'event: error\ndata:\n\n';
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
 
     expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
   });
@@ -481,6 +578,17 @@ describe('createOpenCodeGoOcrClient', () => {
     expect(calls).toHaveLength(1);
   }, 1000);
 
+  it('times out when the body stalls after [DONE]', async () => {
+    const { fetchImpl, calls } = recordingFetch(stallingSseFetch(fiveFrameDonePrefix()));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl), { timeoutMs: 10 })(
+      fiveFrameInput(),
+    );
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'timeout' });
+    expect(calls).toHaveLength(1);
+  }, 1000);
+
   it('aborts a response that exceeds the 256 KiB streaming cap', async () => {
     const stream = streamingBody(4, 100 * 1024);
     const { fetchImpl, calls } = recordingFetch(async () => stream.response);
@@ -522,6 +630,28 @@ describe('createOpenCodeGoOcrClient', () => {
     expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
     expect(stream.wasCancelled()).toBe(true);
     expect(calls).toHaveLength(1);
+  });
+
+  it('enforces the 256 KiB cap after [DONE] regardless of chunk boundaries', async () => {
+    const prefix = fiveFrameDonePrefix();
+    const tail = `: ${'x'.repeat(262_000)}\n\n`;
+    const body = prefix + tail;
+
+    expect(Buffer.byteLength(body)).toBeGreaterThan(256 * 1024);
+
+    const single = chunkedSseResponse([body]);
+    const singleClient = recordingFetch(async () => single);
+    const singleResult = await createOpenCodeGoOcrClient(config(singleClient.fetchImpl))(
+      fiveFrameInput(),
+    );
+    expect(singleResult).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+
+    const split = chunkedSseResponse([prefix, tail]);
+    const splitClient = recordingFetch(async () => split);
+    const splitResult = await createOpenCodeGoOcrClient(config(splitClient.fetchImpl))(
+      fiveFrameInput(),
+    );
+    expect(splitResult).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
   });
 
   it('rejects refusals, truncation, fenced JSON, and trailing prose', async () => {
