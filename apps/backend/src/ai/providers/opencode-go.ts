@@ -161,17 +161,28 @@ type CompletionParse = { ok: true; content: string } | { ok: false; detail: OcrF
 interface SseState {
   content: string;
   contentBytes: number;
-  finishReason: string | null;
   sawDone: boolean;
 }
 
-function extractSseData(event: string): string | null {
-  const dataLines = event
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith('data:'))
-    .map((line) => line.slice(5).replace(/^ /, ''));
-  if (dataLines.length === 0) return null;
-  return dataLines.join('\n').trim();
+interface SseEventFields {
+  event: string | null;
+  data: string | null;
+}
+
+function parseSseEvent(raw: string): SseEventFields {
+  let event: string | null = null;
+  const dataLines: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.startsWith('event:')) {
+      event = line.slice(6).replace(/^ /, '');
+    } else if (line.startsWith('data:')) {
+      dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
+  }
+  return {
+    event,
+    data: dataLines.length === 0 ? null : dataLines.join('\n').trim(),
+  };
 }
 
 function applySseData(data: string, state: SseState): OcrFailureDetail | null {
@@ -204,7 +215,6 @@ function applySseData(data: string, state: SseState): OcrFailureDetail | null {
 
   const finishReason = (choice as { finish_reason?: unknown }).finish_reason;
   if (typeof finishReason === 'string') {
-    state.finishReason = finishReason;
     if (finishReason === 'refusal' || finishReason === 'content_filter') return 'refusal';
     if (finishReason === 'length') return 'truncated';
   }
@@ -225,7 +235,7 @@ function applySseData(data: string, state: SseState): OcrFailureDetail | null {
 function finalizeSse(state: SseState): CompletionParse {
   const content = state.content.trim();
   if (content === '') return { ok: false, detail: 'malformed' };
-  if (!state.sawDone && state.finishReason === null) return { ok: false, detail: 'malformed' };
+  if (!state.sawDone) return { ok: false, detail: 'malformed' };
   if (content.startsWith('```')) return { ok: false, detail: 'malformed' };
   return { ok: true, content };
 }
@@ -238,13 +248,21 @@ async function readSseCompletion(
 
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  const state: SseState = { content: '', contentBytes: 0, finishReason: null, sawDone: false };
+  const state: SseState = { content: '', contentBytes: 0, sawDone: false };
   let buffer = '';
+  let receivedBytes = 0;
 
   const consume = (event: string): CompletionParse | null => {
-    const data = extractSseData(event);
-    if (data === null || data === '') return null;
-    const detail = applySseData(data, state);
+    const fields = parseSseEvent(event);
+    if (fields.event === 'error') {
+      return {
+        ok: false,
+        detail:
+          fields.data === null || fields.data === '' ? 'malformed' : classifyErrorBody(fields.data),
+      };
+    }
+    if (fields.data === null || fields.data === '') return null;
+    const detail = applySseData(fields.data, state);
     if (detail !== null) return { ok: false, detail };
     return state.sawDone ? finalizeSse(state) : null;
   };
@@ -253,6 +271,13 @@ async function readSseCompletion(
     for (;;) {
       const read = await reader.read();
       if (read.done) break;
+
+      receivedBytes += read.value.byteLength;
+      if (receivedBytes > OCR_MAX_RESPONSE_BYTES) {
+        capAbort.abort(new OcrResponseTooLargeError());
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, detail: 'malformed' };
+      }
 
       buffer += decoder.decode(read.value, { stream: true });
       const events = buffer.split(/\r?\n\r?\n/);
@@ -274,8 +299,8 @@ async function readSseCompletion(
 
     buffer += decoder.decode();
     if (buffer.trim() !== '') {
-      const completion = consume(buffer);
-      if (completion !== null) return completion;
+      await reader.cancel().catch(() => undefined);
+      return { ok: false, detail: 'malformed' };
     }
     return finalizeSse(state);
   } catch (error) {

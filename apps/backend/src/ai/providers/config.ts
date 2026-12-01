@@ -1,5 +1,7 @@
 export type InstagramMediaPolicy = 'video_first' | 'never';
 
+const OCR_MODEL_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._:/@+-]*[A-Za-z0-9])?$/;
+
 export interface OcrProviderConfig {
   provider: 'opencode-go';
   model: string;
@@ -28,6 +30,9 @@ export function readOcrProviderConfig(env: NodeJS.ProcessEnv = process.env): Ocr
   const model = env.OCR_MODEL?.trim();
   if (!model) {
     throw new Error('OCR_MODEL is required');
+  }
+  if (!OCR_MODEL_PATTERN.test(model)) {
+    throw new Error('OCR_MODEL must be a valid model id');
   }
 
   return { provider, model, apiKey: env.OPENCODE_GO_API_KEY?.trim() || null };
