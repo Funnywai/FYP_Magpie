@@ -451,6 +451,53 @@ describe('createOpenCodeGoOcrClient', () => {
     expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
   });
 
+  it('rejects content deltas that only complete the JSON after [DONE]', async () => {
+    const content = ocrContent(FIVE_FRAME_RESULTS);
+    const body =
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: content.slice(0, -2) } }],
+      })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n` +
+      'data: [DONE]\n\n' +
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: content.slice(-2) } }],
+      })}\n\n`;
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('rejects OCR content delivered entirely after [DONE]', async () => {
+    const body =
+      'data: [DONE]\n\n' +
+      `data: ${JSON.stringify({
+        choices: [{ delta: { content: ocrContent(FIVE_FRAME_RESULTS) } }],
+      })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`;
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
+
+    expect(result).toMatchObject({ ok: false, reason: 'ocr_failed', detail: 'malformed' });
+  });
+
+  it('accepts keepalive comments after [DONE]', async () => {
+    const body = fiveFrameDonePrefix() + ': keepalive\n\n';
+    const { fetchImpl } = recordingFetch(async () => rawSseResponse(body));
+
+    const result = await createOpenCodeGoOcrClient(config(fetchImpl))(fiveFrameInput());
+
+    expect(result).toEqual({
+      ok: true,
+      frames: FIVE_FRAME_RESULTS.map((frame) => ({
+        frameIndex: frame.frameIndex,
+        text: frame.text,
+      })),
+    });
+  });
+
   it('builds ordered frame blocks in ascending index with base64 JPEG data URLs', async () => {
     const a = Uint8Array.from([0x0a]);
     const b = Uint8Array.from([0x0b]);

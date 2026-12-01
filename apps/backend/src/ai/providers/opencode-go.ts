@@ -227,6 +227,7 @@ function applySseData(data: string, state: SseState): OcrFailureDetail | null {
   if (content === undefined || content === null) return null;
   if (typeof content !== 'string') return 'malformed';
 
+  if (state.sawDone) return null;
   state.content += content;
   state.contentBytes += Buffer.byteLength(content);
   return state.contentBytes > OCR_MAX_RESPONSE_BYTES ? 'malformed' : null;
