@@ -36,7 +36,7 @@ These terms are a working draft. They describe how Magpie is intended to operate
 
 3.2 The licence covers transient processing: fetching the page, reading its metadata, and, for video posts, downloading the video to temporary storage for transcription and text extraction.
 
-3.3 Original media is deleted before each background capture attempt ends, whether it succeeds or fails. If an attempt is interrupted by a crash or restart, the leftover temporary files are swept at startup. Original media is not kept in Magpie's storage, not placed on a CDN, and not given a public URL.
+3.3 Original media is deleted before each background capture attempt ends, whether it succeeds or fails. If cleanup cannot be confirmed, the item is not marked done and the temporary directory is retried and swept at startup. If an attempt is interrupted by a crash or restart, the leftover temporary files are swept at startup. Original media is not kept in Magpie's storage, not placed on a CDN, and not given a public URL.
 
 3.4 The licence ends when processing ends, apart from the derived data described in section 6.
 
@@ -72,7 +72,7 @@ These terms are a working draft. They describe how Magpie is intended to operate
 
 ## 6. Retention and deletion
 
-6.1 Magpie keeps the caption, the author when available, the transcript, the extracted fields, and the embeddings.
+6.1 Magpie keeps the caption, the transcript, the extracted fields, and the embeddings. An author field is planned; until that column ships, no author is stored.
 
 6.2 Magpie does not keep the original video, the extracted audio, or the raw page HTML.
 

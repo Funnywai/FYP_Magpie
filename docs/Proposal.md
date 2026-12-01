@@ -36,7 +36,7 @@ This project serves both as a **practical engineering endeavour** — delivering
 | Backend | Node.js with TypeScript (Hono) |
 | Database | PostgreSQL via Supabase, with pgvector for embeddings |
 | Authentication | Supabase Auth |
-| AI / Multimodal | Google Gemini for caption and visual understanding, OCR, structured output, and embeddings |
+| AI / Multimodal | OpenCode Go for OCR/vision/structured output (current local config `glm-5.3-flash`); Google Gemini intended when regional access allows; embeddings TBD |
 | Speech-to-Text | Deepgram (Cantonese / mixed-language) |
 | External APIs | Google Maps / Places, Hong Kong Observatory Open Data + Open-Meteo, TMDB / AniList / trace.moe (optional) |
 | Version Control | GitHub (monorepo) |
@@ -54,7 +54,7 @@ This project serves both as a **practical engineering endeavour** — delivering
 
 ### 2.1 Multimodal Content Capture and Extraction
 
-**Explanation:** Users share a public post or video URL to the application. The system extracts the caption, transcribes the spoken audio with attention to Cantonese, and applies OCR to selected video frames to recover on-screen text. When a platform restricts server-side access to the media, the system falls back gracefully — using caption and metadata only, or prompting the user to share a screen recording.
+**Explanation:** Users share a public post or video URL to the application. The system extracts the caption, transcribes the spoken audio with attention to Cantonese, and applies OCR to selected video frames to recover on-screen text. When a platform restricts server-side access to the media, the item ends in `needs_media` with a reason and next step, never silently downgraded to caption-only `done`; caption and any completed transcript/OCR work are retained. Prompting the user to share a file or screen recording is planned once file intake ships.
 
 **Importance:** This is the entry point of the entire pipeline. If capture fails, every downstream feature is worthless. A robust, multi-path capture strategy grounded in the media the user already has access to makes the system resilient to platform restrictions.
 
@@ -114,7 +114,7 @@ This project serves both as a **practical engineering endeavour** — delivering
 
 - **Frontend:** React Native via the Expo framework for cross-platform mobile development. Expo streamlines build tooling and device capability access; a development client build is used to support a native share extension, which allows the application to receive shared links, files, and text from other apps.
 - **Backend:** Node.js with TypeScript, organised as a RESTful API server using the Hono framework. TypeScript ensures type safety across the codebase and aligns with the frontend language ecosystem.
-- **AI Layer:** Google Gemini for multimodal understanding (caption, visual, and OCR), structured output generation, and text embeddings. A provider abstraction layer isolates model-specific code so that alternative providers can be substituted with minimal changes.
+- **AI Layer:** OpenCode Go currently handles OCR, vision, and structured output; Google Gemini remains the intended provider for broader multimodal understanding and embeddings when regional access allows. A provider abstraction layer isolates model-specific code so that alternative providers can be substituted with minimal changes.
 
 ### 3.2 Database
 
@@ -129,6 +129,8 @@ This project serves both as a **practical engineering endeavour** — delivering
 - **Integration Testing:** Supertest for API endpoint testing; mock external API responses to ensure deterministic test outcomes.
 - **End-to-End Testing:** Maestro or Detox for mobile UI testing, covering critical user flows (share and capture, search, item correction, itinerary generation).
 - **AI Output Evaluation:** Custom evaluation scripts to assess extraction accuracy, semantic retrieval quality, and ranking performance against baseline approaches.
+
+> **Current implementation:** backend tests use Vitest and Hono's `app.request`; database RLS tests use pgTAP. Supertest, Maestro/Detox, and custom evaluation scripts remain proposed, not shipped.
 
 ### 3.4 Version Control
 
@@ -277,7 +279,7 @@ multimodal-content-retrieval/
 │       │   │   ├── retrieval/       # Embedding, search, and ranking
 │       │   │   └── planner/         # Weather-aware itinerary scheduling
 │       │   ├── ai/                  # Model provider abstraction and prompts
-│       │   │   ├── providers/       # Gemini / alternate providers
+│       │   │   ├── providers/       # OpenCode Go / Gemini / alternate providers
 │       │   │   └── schemas/         # Structured output schemas
 │       │   ├── models/              # Database models and queries
 │       │   ├── middleware/          # Auth, error handling, logging
@@ -315,6 +317,8 @@ multimodal-content-retrieval/
 ├── package.json                     # Root package.json (workspaces)
 └── turbo.json                       # Turborepo configuration (optional)
 ```
+
+> **Current implementation note:** the live repository layout is documented in `docs/tech-stack.md`; this section records the original proposal layout.
 
 ---
 
@@ -423,7 +427,7 @@ Represents a user-defined or shared collection of items.
 | `owner_id` | Foreign key to User |
 | `name` | Collection name |
 | `description` | Optional description |
-| `is_shared` | Whether the collection is shared |
+| `is_shared` | Legacy compatibility metadata only; access comes from explicit `CollectionMember` rows |
 | `parent_id` | Foreign key to Collection for nesting (nullable) |
 
 ### 8.9 CollectionItem
@@ -474,6 +478,8 @@ Represents a single stop within an itinerary day.
 | `indoor_outdoor` | Classification used by the weather-aware scheduler |
 | `order_index` | Ordering within the day |
 
+> **Current implementation note:** membership is stored in `CollectionMember` (SPEC §3.13); `collections.is_shared` never grants access. The tables above are the original proposal overview.
+
 ---
 
 ## 9. API Integration Options
@@ -482,7 +488,7 @@ Represents a single stop within an itinerary day.
 
 | **API** | **Role in Project** | **Usage** |
 | --- | --- | --- |
-| **Google Gemini API** | Core multimodal understanding, structured extraction, and embeddings | Processes caption, audio, and frames; generates semantic labels, content types, highlights, and text embeddings; constrained to structured output for reliable extraction |
+| **OpenCode Go (current) / Google Gemini (intended)** | OCR, vision, and structured extraction; Gemini remains intended for broader multimodal work and embeddings | OpenCode Go runs the Part 4 OCR/vision/structured-output path; Gemini is not currently wired because of regional access; embeddings remain TBD |
 | **Speech-to-Text API (Deepgram)** | Cantonese and mixed-language speech recognition | Transcribes spoken content from video audio, with timestamped segments that support evidence linking |
 | **Google Maps Platform (Maps SDK, Places API)** | Core geospatial functionality: place resolution, details, and map rendering | Resolves extracted place names to coordinates and opening hours; displays saved places on the map and supplies data to the itinerary scheduler |
 | **Weather API (Hong Kong Observatory Open Data / Open-Meteo)** | Weather forecasting for the itinerary planner | Supplies forecasts used to reorder outdoor activities and trigger user notifications |
@@ -509,7 +515,7 @@ Represents a single stop within an itinerary day.
 **Mitigation:**
 
 - Adopt a multi-path capture strategy that prioritises user-provided media (shared file or screen recording); allow bounded server-side embed fetch only for a single explicitly shared URL
-- Treat caption and metadata extraction as a reliable fallback when full media is unavailable, and inform the user of the next step when a URL cannot be fully processed
+- Treat caption and metadata extraction as a reliable retained fallback when full media is unavailable, but do not silently downgrade the item to caption-only `done`; inform the user of the next step when a URL cannot be fully processed
 - Design provider abstraction around platform-specific handling so that changes in platform behaviour can be isolated and updated
 - Cache derived assets only; never persist the original video or extracted audio
 
@@ -523,7 +529,7 @@ Represents a single stop within an itinerary day.
 - Store only the data functionally required, and avoid redistributing original videos
 - Delete original media after processing, retaining only derived data and thumbnails
 - Document data handling practices in accordance with university ethics guidelines
-- Restrict server-side fetching to a bounded transient path: one logical embed fetch plus at most one canonical post-page fallback (bounded retries) per explicitly shared URL, transient media processing in OS temp storage, deletion within the same request, and no in-app playback or public URLs.
+- Restrict server-side fetching to a bounded transient path: one logical embed fetch plus at most one canonical post-page fallback (bounded retries) per explicitly shared URL, transient media processing in OS temp storage, deletion before each background attempt ends (the capture request returns before processing begins), and no in-app playback or public URLs.
 - Publish terms that place the rights warranty on the user and operate a monitored takedown channel that removes derived data, not only the media.
 
 ### 10.3 AI Extraction Quality and Hallucination
