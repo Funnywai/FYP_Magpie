@@ -13,6 +13,7 @@ export const iconPaths = {
   search: 'M10 4a6 6 0 1 0 0 12 6 6 0 0 0 0-12z M15 15l5 5',
   alert: 'M12 4L2.5 20h19z M12 10v5 M12 17.5v.5',
   close: 'M6 6l12 12 M18 6L6 18',
+  trash: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v6 M14 11v6',
   back: 'M15 5l-7 7 7 7',
   chevronDown: 'M6 9l6 6 6-6',
   chevronRight: 'M9 6l6 6-6 6',

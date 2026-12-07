@@ -41,6 +41,7 @@ function matchesQuery(item: Item, query: string): boolean {
   if (!q) return true;
   const haystack = [
     item.title,
+    item.caption ?? '',
     item.meta.zh,
     item.meta.en,
     ...item.highlights,

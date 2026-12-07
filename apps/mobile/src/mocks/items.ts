@@ -21,6 +21,8 @@ export type Segment = { at: string; lang: Language; text: string };
 export type Item = {
   id: string;
   title: string;
+  /** Full caption from the post; searched locally, not shown on the card. */
+  caption?: string;
   platform: SourcePlatform;
   contentType: ContentType;
   status: ItemStatus;

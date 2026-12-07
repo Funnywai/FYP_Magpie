@@ -22,6 +22,8 @@ type ItemsApi = {
   /** Resolves true only when this request's result became the current list. */
   reload: () => Promise<boolean>;
   applyTrackedItem: (saved: SavedItem) => void;
+  /** Drops a deleted item from the list and from the tracker snapshots. */
+  removeItem: (id: string) => void;
   react: (id: string, reaction: 'like' | 'dislike') => void;
   toggleSave: (id: string) => void;
 };
@@ -98,6 +100,11 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
     setItems((current) => mergeTrackedItem(current, saved));
   }, []);
 
+  const removeItem = useCallback((id: string) => {
+    trackedSnapshotsRef.current.delete(id);
+    setItems((current) => current.filter((it) => it.id !== id));
+  }, []);
+
   // Memoised so consumers only re-render when items or the demo state change.
   const api = useMemo<ItemsApi>(
     () => ({
@@ -110,11 +117,12 @@ export function ItemsProvider({ children }: { children: ReactNode }) {
       setDemo,
       reload,
       applyTrackedItem,
+      removeItem,
       // Pressing the active reaction again clears it.
       react: (id, reaction) => patch(id, (it) => ({ ...it, reaction: it.reaction === reaction ? undefined : reaction })),
       toggleSave: (id) => patch(id, (it) => ({ ...it, saved: !it.saved })),
     }),
-    [items, loading, error, hasLoaded, hasMore, demo, reload, applyTrackedItem, patch],
+    [items, loading, error, hasLoaded, hasMore, demo, reload, applyTrackedItem, removeItem, patch],
   );
 
   return <ItemsContext.Provider value={api}>{children}</ItemsContext.Provider>;

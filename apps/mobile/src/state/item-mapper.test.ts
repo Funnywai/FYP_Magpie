@@ -48,8 +48,12 @@ describe('toUiItem', () => {
     });
   });
 
-  it('falls back to the source URL when the title is missing', () => {
-    expect(toUiItem({ ...saved, title: null }).title).toBe(saved.sourceUrl);
+  it('uses the first caption line when the title is missing', () => {
+    expect(toUiItem({ ...saved, title: null, caption: 'Omakase in TST\nBook early' }).title).toBe('Omakase in TST');
+  });
+
+  it('falls back to the source URL when title and caption are missing', () => {
+    expect(toUiItem({ ...saved, title: null, caption: null }).title).toBe(saved.sourceUrl);
   });
 
   it('surfaces a failed item status reason with a localized next step', () => {

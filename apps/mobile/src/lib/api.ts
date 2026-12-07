@@ -311,6 +311,11 @@ export async function getItemDetail(
   return parseSuccess(itemDetailResponseSchema, body);
 }
 
+/** DELETE /api/items/:id — the server removes the row and its stored thumbnail/frames. */
+export async function deleteItem(id: Uuid, signal?: AbortSignal): Promise<void> {
+  await apiFetch<unknown>(`/api/items/${encodeURIComponent(id)}`, { method: 'DELETE', signal });
+}
+
 const THUMBNAIL_TTL_SECONDS = 300;
 
 /**

@@ -4,6 +4,7 @@ import { Image, Linking, Pressable, ScrollView, View } from 'react-native';
 
 import { uuidSchema, type ItemDetailResponse } from '@magpie/shared';
 
+import { BottomSheet } from '../components/BottomSheet';
 import { Button } from '../components/Button';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBanner } from '../components/ErrorBanner';
@@ -17,12 +18,12 @@ import { Tag } from '../components/Tag';
 import { Thumb } from '../components/Thumb';
 import { Txt } from '../components/Txt';
 import { useLang } from '../i18n/LangProvider';
-import { getItemDetail, getItemThumbnailUrl } from '../lib/api';
+import { ApiClientError, deleteItem, getItemDetail, getItemThumbnailUrl } from '../lib/api';
 import type { RootNav, RootParamList } from '../navigation/types';
 import { useCapturedItem } from '../state/CaptureTrackerProvider';
 import { isTerminalStatus } from '../state/capture-poll';
 import { catchUpDecision, detailFailureOutcome, detailReadSource, showRefreshStatus } from '../state/detail-view';
-import { failureFor, toUiItem } from '../state/item-mapper';
+import { displayTitle, failureFor, toUiItem } from '../state/item-mapper';
 import { useItems } from '../state/ItemsProvider';
 import { border, radius } from '../theme/tokens';
 import { useLayout } from '../theme/useLayout';
@@ -51,7 +52,10 @@ export function DetailScreen() {
   const { id } = useRoute<RouteProp<RootParamList, 'Detail'>>().params;
   const { colors } = useTheme();
   const { s, loc, lang } = useLang();
-  const { items, reload } = useItems();
+  const { items, reload, removeItem } = useItems();
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState(false);
   // Stack screen: all four safe-area insets apply.
   const L = useLayout(false);
   // An invalid route id is a not-found, and must never reach the network.
@@ -222,6 +226,25 @@ export function DetailScreen() {
         ? { kind: 'loading' }
         : state;
 
+  const doDelete = async () => {
+    setDeleting(true);
+    setDeleteError(false);
+    try {
+      await deleteItem(id);
+    } catch (error) {
+      // A 404 means it is already gone, which is the outcome the user asked for.
+      if (!(error instanceof ApiClientError && error.code === 'NOT_FOUND')) {
+        setDeleting(false);
+        setDeleteError(true);
+        return;
+      }
+    }
+    setDeleting(false);
+    setConfirmDelete(false);
+    removeItem(id);
+    nav.goBack();
+  };
+
   // 48px bordered back control; the OS gesture / hardware back also works.
   const back = (
     <Pressable accessibilityRole="button" accessibilityLabel={s.back} onPress={() => nav.goBack()} style={{ width: 48, height: 48, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface, borderWidth: border.width, borderColor: colors.ink, borderRadius: radius.button }}>
@@ -285,7 +308,7 @@ export function DetailScreen() {
         {/* Opening the original post is the one outward link, and it only calls the OS. */}
         <Button label={s.openOriginal} variant="ghost" accessibilityHint={s.openOriginalHint} onPress={() => void Linking.openURL(item.sourceUrl).catch(() => undefined)} style={{ alignSelf: 'flex-start' }} />
         <Txt type="title" accessibilityRole="header">
-          {item.title?.trim() || item.sourceUrl}
+          {displayTitle(item)}
         </Txt>
         <Txt type="caption" color="textSecondary">
           {`${s.platformName}: ${platformLabel[item.sourcePlatform]} · ${s.contentLabel[item.contentType]}`}
@@ -373,7 +396,22 @@ export function DetailScreen() {
   // Fixed layout: back row then scrolling body; no pinned action bar.
   return (
     <Screen>
-      <View style={{ paddingLeft: L.padLeft, paddingRight: L.padRight, paddingVertical: 8 }}>{back}</View>
+      <View style={{ paddingLeft: L.padLeft, paddingRight: L.padRight, paddingVertical: 8, flexDirection: 'row', justifyContent: 'space-between' }}>
+        {back}
+        {view.kind === 'loaded' && (
+          <Pressable accessibilityRole="button" accessibilityLabel={s.deleteItem} onPress={() => { setDeleteError(false); setConfirmDelete(true); }} style={{ width: 48, height: 48, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface, borderWidth: border.width, borderColor: colors.ink, borderRadius: radius.button }}>
+            <Icon name="trash" color="dangerText" />
+          </Pressable>
+        )}
+      </View>
+      <BottomSheet visible={confirmDelete} onClose={() => !deleting && setConfirmDelete(false)} title={s.deleteConfirmTitle}>
+        <View style={{ gap: 12 }}>
+          <Txt type="body">{s.deleteConfirmBody}</Txt>
+          {deleteError && <Txt type="body" bold color="dangerText">{s.deleteFailed}</Txt>}
+          <Button label={s.deleteItem} disabled={deleting} onPress={() => void doDelete()} />
+          <Button label={s.cancel} variant="secondary" disabled={deleting} onPress={() => setConfirmDelete(false)} />
+        </View>
+      </BottomSheet>
       {/* Content is centred and capped at 720px on tablets. */}
       <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingLeft: L.padLeft, paddingRight: L.padRight, paddingBottom: 24, gap: 16, width: '100%', maxWidth: 720 + L.gutter * 2, alignSelf: 'center' }}>
         {body()}

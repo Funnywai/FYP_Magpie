@@ -34,13 +34,20 @@ export function failureFor(saved: SavedItem): Failure | undefined {
  * The list endpoint does not return per-field values or transcript segments,
  * so those stay empty until the detail endpoint fills them in later.
  */
+/** Stored title, else the caption's first line, else the URL as a last resort. */
+export function displayTitle(saved: Pick<SavedItem, 'title' | 'caption' | 'sourceUrl'>): string {
+  const line = saved.caption?.trim().split('\n')[0]?.trim();
+  return saved.title?.trim() || (line ? line.slice(0, 80) : '') || saved.sourceUrl;
+}
+
 export function toUiItem(saved: SavedItem): Item {
   const highlights = saved.highlights.filter((value): value is string => typeof value === 'string');
   const failure = failureFor(saved);
 
   return {
     id: saved.id,
-    title: saved.title ?? saved.sourceUrl,
+    title: displayTitle(saved),
+    ...(saved.caption ? { caption: saved.caption } : {}),
     platform: saved.sourcePlatform,
     contentType: saved.contentType,
     status: saved.status,
